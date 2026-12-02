@@ -171,7 +171,7 @@ def get_refund_status(
             """
             SELECT SUM(net_excess_aed) as total_excess,
                    SUM(CASE WHEN status IN ('URGENT', 'DUE_SOON') THEN net_excess_aed ELSE 0 END) as at_risk
-            FROM credit_ledger WHERE business_id = ? AND status NOT IN ('EXPIRED', 'CLAIMED');
+            FROM credit_ledger WHERE business_id = ? AND status != 'EXPIRED';
             """,
             (biz_id,),
         )

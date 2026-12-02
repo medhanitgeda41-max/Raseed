@@ -9,7 +9,7 @@ Golden Rule:
 import json
 import time
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple
 from database.connection import get_db_connection, get_or_create_default_business
 from guards.refund_guard import verify_refund_claim
 
@@ -277,11 +277,10 @@ def _apply_action_mutation(cursor, action_type: str, payload: Dict[str, Any], bu
     elif action_type == "SUBMIT_REFUND_APPLICATION":
         cursor.execute(
             """
-            INSERT INTO refund_records (business_id, period_codes, total_refund_claimed_aed, fta_status, approved_at)
-            VALUES (?, ?, ?, 'SUBMITTED', ?);
+            INSERT INTO refund_records (business_id, period_codes, total_refund_claimed_aed, fta_status)
+            VALUES (?, ?, ?, 'SUBMITTED');
             """,
-            (business_id, json.dumps(payload["period_codes"]), payload["claimed_amount"],
-             __import__("datetime").datetime.now(__import__("zoneinfo").ZoneInfo("Asia/Dubai")).strftime("%Y-%m-%d %H:%M")),
+            (business_id, json.dumps(payload["period_codes"]), payload["claimed_amount"]),
         )
         # Mark credit ledger rows as CLAIMED for this business
         for p in payload["period_codes"]:
@@ -368,58 +367,5 @@ def save_business_profile(
                 ),
             )
         return True
-    finally:
-        conn.close()
-
-
-def refresh_pending_refund_actions(
-    business_id: int,
-    db_path: Optional[Path] = None,
-) -> List[Dict[str, Any]]:
-    """Keep refund requests that are still waiting for approval in step with the books.
-
-    Called after every upload or correction: each PENDING_APPROVAL refund is
-    recalculated from the credit ledger (code, not AI). Approved or rejected
-    actions are never changed. Returns the list of changes made.
-    """
-    from tools.compute_tools import compute_refund_claim
-
-    conn = get_db_connection(db_path=db_path, readonly=False)
-    changes: List[Dict[str, Any]] = []
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT id, payload_json FROM staged_actions WHERE business_id = ? AND status = 'PENDING_APPROVAL' "
-            "AND action_type IN ('SUBMIT_REFUND_APPLICATION', 'PREPARE_REFUND_PACKAGE');",
-            (business_id,),
-        )
-        pending = [dict(r) for r in cur.fetchall()]
-        if not pending:
-            return []
-        claim = compute_refund_claim(business_id=business_id, db_path=db_path)
-        with conn:
-            for act in pending:
-                try:
-                    payload = json.loads(act["payload_json"] or "{}")
-                except Exception:
-                    payload = {}
-                old_amt = round(float(payload.get("claimed_amount", 0.0) or 0.0), 2)
-                old_periods = list(payload.get("period_codes", []) or [])
-                new_amt, new_periods = claim["claimed_amount"], claim["period_codes"]
-                if abs(old_amt - new_amt) < 0.01 and sorted(old_periods) == sorted(new_periods):
-                    continue
-                payload["claimed_amount"] = new_amt
-                payload["period_codes"] = new_periods
-                conn.execute("UPDATE staged_actions SET payload_json = ? WHERE id = ?;", (json.dumps(payload), act["id"]))
-                conn.execute(
-                    "INSERT INTO audit_events (business_id, actor, event_type, details_json) VALUES (?, 'SYSTEM', ?, ?);",
-                    (business_id, "REFUND_RECALCULATED", json.dumps({
-                        "action_id": act["id"], "old_amount": old_amt, "new_amount": new_amt,
-                        "old_periods": old_periods, "new_periods": new_periods,
-                    })),
-                )
-                changes.append({"action_id": act["id"], "old_amount": old_amt, "new_amount": new_amt,
-                                "old_periods": old_periods, "new_periods": new_periods})
-        return changes
     finally:
         conn.close()

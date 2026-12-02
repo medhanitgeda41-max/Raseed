@@ -96,16 +96,8 @@ def _build_provider_chain(local_ai_only: bool = False) -> List[Dict[str, Any]]:
 
     if settings.llm_mode == "local":
         return [ollama_qwen, groq_120b, groq_20b, gemini_flash]
-
-    cloud = [p for p in (groq_120b, gemini_flash, groq_20b) if p["api_key"]]
-    if cloud:
-        # Cloud keys configured: answer only with Groq / Gemini (no local or rule-based fallback).
-        return cloud
-    return [groq_120b, groq_20b, gemini_flash, ollama_qwen]
-
-
-def _cloud_only(providers: List[Dict[str, Any]]) -> bool:
-    return bool(providers) and all(p["is_cloud"] and p["api_key"] for p in providers)
+    else:
+        return [groq_120b, groq_20b, gemini_flash, ollama_qwen]
 
 
 def _deterministic_offline_engine(
@@ -261,19 +253,8 @@ def ask(
                 })
 
     providers = _build_provider_chain(local_ai_only=local_ai_only)
-    cloud_only = _cloud_only(providers)
-    # In cloud-only mode keep trying (Groq -> Gemini -> Groq 20b) for a few rounds
-    # instead of dropping to the rule-based engine; rate limits usually clear in seconds.
-    rounds = 3 if cloud_only else 1
-    attempts = [(r, p) for r in range(rounds) for p in providers]
 
-    import time as _time
-    last_round = -1
-    for round_idx, provider_config in attempts:
-        if round_idx != last_round:
-            if round_idx > 0:
-                _time.sleep(1.5 * round_idx)
-            last_round = round_idx
+    for provider_config in providers:
         p_name = provider_config["name"]
         api_key = provider_config["api_key"]
         base_url = provider_config["base_url"]
@@ -300,8 +281,8 @@ def ask(
                     masked_messages.append(m)
 
             # 2. Execute Client Request (fast timeout <= 1.5s and 0 retries for local Ollama when offline)
-            provider_timeout = 1.5 if not is_cloud else max(settings.request_timeout_seconds, 45)
-            provider_retries = 0 if not is_cloud else max(settings.max_llm_retries, 2)
+            provider_timeout = 1.5 if not is_cloud else settings.request_timeout_seconds
+            provider_retries = 0 if not is_cloud else settings.max_llm_retries
 
             client = OpenAI(
                 api_key=api_key or "local",
@@ -350,18 +331,6 @@ def ask(
             logger.warning("Provider %s failed: %s. Falling back to next provider...", p_name, str(e))
             continue
 
-    if cloud_only:
-        logger.error("Groq and Gemini both failed after %d rounds.", rounds)
-        return LLMResponse(
-            content=(
-                "Sorry, the AI service is busy right now and didn't answer in time. "
-                "Your data is safe. Please send your message again in a few seconds."
-            ),
-            tool_calls=[],
-            provider="cloud_unavailable",
-            is_offline_fallback=True,
-        )
-
-    # No cloud keys configured -> Deterministic offline engine
+    # All providers exhausted -> Deterministic offline engine
     logger.warning("All LLM providers failed or unavailable. Falling back to deterministic offline engine.")
     return _deterministic_offline_engine(prepared_messages, tools)

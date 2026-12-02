@@ -637,7 +637,7 @@ def run_escalate_legal_uncertainties(
                     """
                     SELECT id, supplier_name, invoice_number, date, vat_amount, eligibility_status, eligibility_reason
                     FROM invoices
-                    WHERE business_id = ? AND (eligibility_status = 'NEEDS_REVIEW' OR (eligibility_status = 'DUPLICATE' AND COALESCE(eligibility_reason, '') NOT LIKE 'Also in %'));
+                    WHERE business_id = ? AND eligibility_status IN ('NEEDS_REVIEW', 'DUPLICATE');
                     """,
                     (biz_id,),
                 )

@@ -25,10 +25,10 @@ from agent.recovery_planner import build_or_update_recovery_plan
 
 
 STATUS_COLORS = {
-    "OK": "#0F766E",          # Teal: safe
-    "DUE_SOON": "#F59E0B",    # Amber: claim soon
-    "URGENT": "#DC2626",      # Red: deadline close
-    "EXPIRED": "#94A3B8",     # Grey: lost
+    "OK": "#28a745",          # Green
+    "DUE_SOON": "#fd7e14",    # Orange
+    "URGENT": "#dc3545",      # Red
+    "EXPIRED": "#6c757d",     # Grey
 }
 
 
@@ -71,13 +71,13 @@ def render_all_periods_view(
     colors = []
     for s in statuses:
         if s == "OK":
-            colors.append(STATUS_COLORS["OK"])  # Green
+            colors.append("#28a745")  # Green
         elif s in ("DUE_SOON", "URGENT"):
-            colors.append(STATUS_COLORS["DUE_SOON"])
+            colors.append("#fd7e14")  # Orange
         elif s == "EXPIRED":
             colors.append("#6c757d")  # Grey
         else:
-            colors.append(STATUS_COLORS["OK"])
+            colors.append("#28a745")
 
     expiry_dates = [format_date_plain(r["expiry_date"]) for r in ledger]
     days_left = [r["days_remaining"] for r in ledger]
@@ -262,7 +262,7 @@ def render_reconciliation_view(business_id: int, db_path: Optional[Path] = None)
             labels=[cause_labels.get(c, c.replace("_", " ").title()) for c in causes.keys()],
             values=list(causes.values()),
             hole=0.45,
-            marker_colors=["#DC2626", "#F59E0B", "#2563EB", "#7C3AED"],
+            marker_colors=["#dc3545", "#fd7e14", "#007bff", "#6f42c1"],
         )])
         fig.update_layout(
             title="Differences by Accounting Cause",
@@ -441,16 +441,90 @@ def render_vat_credit_panel(
     simple_mode: bool = False,
 ) -> str:
     """Main renderer for the fixed 50% left visual panel."""
-    st.markdown("<div style='font-size:1.15rem;font-weight:700;color:#0F172A;margin:.1rem 0 .6rem 0'>VAT details "
-                "<span style='font-weight:500;color:#64748B;font-size:.85rem'>· credits by tax period, deadlines and documents</span></div>",
-                unsafe_allow_html=True)
+    st.markdown("### 🏛️ VAT Credit Panel")
 
     ledger = get_credit_ledger(business_id=business_id, db_path=db_path)
     ref = get_refund_status(business_id=business_id, db_path=db_path)
     total_avail = float(ref.get("total_available_credits_aed", 0.0))
     at_risk_amt = float(ref.get("at_risk_credits_aed", 0.0))
 
-    # The headline numbers are shown once, in the cards at the top of the page.
+    if simple_mode:
+        # Calculate problems count
+        problems_cnt = 0
+        try:
+            rec = reconcile_4_way(business_id=business_id, db_path=db_path)
+            problems_cnt += len(rec.get("discrepancies", []))
+        except Exception:
+            pass
+
+        try:
+            from database.connection import get_db_connection
+            conn = get_db_connection(db_path=db_path, readonly=True)
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT COUNT(*) as cnt FROM invoices WHERE business_id = ? AND eligibility_status IN ('NEEDS_REVIEW', 'DUPLICATE');",
+                (business_id,),
+            )
+            row = cur.fetchone()
+            if row:
+                problems_cnt += int(row["cnt"])
+            conn.close()
+        except Exception:
+            pass
+
+        # 1. Top of VAT Credit Panel: 3 big numbers only
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.markdown(
+                f"""
+                <div style="background: rgba(40, 167, 69, 0.08); border: 1px solid rgba(40, 167, 69, 0.3); border-radius: 8px; padding: 12px 6px; text-align: center;">
+                    <div style="font-size: 0.82rem; color: #495057; font-weight: 600; margin-bottom: 3px;">Money you can get back</div>
+                    <div style="font-size: 1.55rem; color: #28a745; font-weight: 800; line-height: 1.2;">AED {total_avail:,.2f}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        with c2:
+            if at_risk_amt > 0:
+                val_str = f"AED {at_risk_amt:,.2f}"
+                color = "#fd7e14"
+                bg_col = "rgba(253, 126, 20, 0.08)"
+                border_col = "rgba(253, 126, 20, 0.3)"
+            else:
+                val_str = "None! 🎉"
+                color = "#28a745"
+                bg_col = "rgba(40, 167, 69, 0.08)"
+                border_col = "rgba(40, 167, 69, 0.3)"
+            st.markdown(
+                f"""
+                <div style="background: {bg_col}; border: 1px solid {border_col}; border-radius: 8px; padding: 12px 6px; text-align: center;">
+                    <div style="font-size: 0.82rem; color: #495057; font-weight: 600; margin-bottom: 3px;">Expiring soon</div>
+                    <div style="font-size: 1.55rem; color: {color}; font-weight: 800; line-height: 1.2;">{val_str}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        with c3:
+            if problems_cnt > 0:
+                p_val_str = f"{problems_cnt}"
+                p_color = "#dc3545"
+                p_bg = "rgba(220, 53, 69, 0.08)"
+                p_border = "rgba(220, 53, 69, 0.3)"
+            else:
+                p_val_str = "All good! 🎉"
+                p_color = "#28a745"
+                p_bg = "rgba(40, 167, 69, 0.08)"
+                p_border = "rgba(40, 167, 69, 0.3)"
+            st.markdown(
+                f"""
+                <div style="background: {p_bg}; border: 1px solid {p_border}; border-radius: 8px; padding: 12px 6px; text-align: center;">
+                    <div style="font-size: 0.82rem; color: #495057; font-weight: 600; margin-bottom: 3px;">Problems to fix</div>
+                    <div style="font-size: 1.55rem; color: {p_color}; font-weight: 800; line-height: 1.2;">{p_val_str}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        st.markdown("<div style='margin-bottom: 10px;'></div>", unsafe_allow_html=True)
 
     # View Buttons
     if simple_mode:
@@ -477,8 +551,7 @@ def render_vat_credit_panel(
     selected_view = current_view
     for idx, (label, v_key, tip) in enumerate(btn_labels):
         is_active = current_view == v_key
-        if v_cols[idx].button(label, key=f"panel_btn_{v_key}", use_container_width=True, help=tip,
-                              type="primary" if is_active else "secondary"):
+        if v_cols[idx].button(f"{'▶ ' if is_active else ''}{label}", key=f"panel_btn_{v_key}", use_container_width=True, help=tip):
             selected_view = v_key
             st.session_state.panel_view = v_key
             st.rerun()
@@ -516,7 +589,7 @@ def render_vat_credit_panel(
     else:
         caption_text = f"Showing: {selected_view}"
 
-    st.caption(caption_text.replace("Showing: ", ""))
+    st.caption(f"📌 *{caption_text}*")
     st.markdown("---")
 
     # Render Active View

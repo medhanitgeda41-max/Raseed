@@ -452,7 +452,6 @@ TENANT_TABLES = [
     "chat_messages",
     "memory_notes",
     "cached_column_mappings",
-    "parked_rows",
 ]
 
 _MIGRATION_COLUMNS = [
@@ -468,10 +467,6 @@ _MIGRATION_COLUMNS = [
     ("users", "is_totp_enabled INTEGER DEFAULT 0"),
     ("users", "backup_codes_json TEXT"),
     ("business_profile", "local_ai_only INTEGER NOT NULL DEFAULT 0"),
-    ("uploaded_documents", "included_in_analysis INTEGER NOT NULL DEFAULT 1"),
-    ("uploaded_documents", "reader_version INTEGER NOT NULL DEFAULT 0"),
-    ("refund_records", "approved_at TEXT"),
-    ("refund_records", "fta_note TEXT"),
 ]
 
 _INIT_DONE: set = set()
@@ -513,14 +508,6 @@ def _init_postgres(url: str, schema_sql: str, reset: bool = False) -> None:
             col_pg = re.sub(r"\bTIMESTAMP\b", "TIMESTAMPTZ", col)
             run(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col_pg};")
 
-        # 2b. Allow the 'evidence' document type on databases created by older versions
-        try:
-            run("ALTER TABLE uploaded_documents DROP CONSTRAINT IF EXISTS uploaded_documents_document_type_check;")
-            run("ALTER TABLE uploaded_documents ADD CONSTRAINT uploaded_documents_document_type_check CHECK "
-                "(document_type IN ('invoice', 'register', 'vat_return', 'ledger', 'fta_guide', 'evidence', 'other'));")
-        except Exception:
-            pass
-
         # 3. Upgrade any 4-byte REAL money columns created by older versions
         try:
             cols = raw.execute(
@@ -558,26 +545,6 @@ def _init_postgres(url: str, schema_sql: str, reset: bool = False) -> None:
                 f"SELECT setval(pg_get_serial_sequence('{tbl}', 'id'), "
                 f"GREATEST(coalesce((SELECT max(id) FROM {tbl}), 1), 1));"
             )
-
-
-def _sqlite_allow_evidence_type(conn) -> None:
-    """Older SQLite databases have a CHECK list without 'evidence': rebuild that one table in place."""
-    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='uploaded_documents';").fetchone()
-    sql = (row[0] if row else "") or ""
-    if not sql or "'evidence'" in sql:
-        return
-    new_sql = sql.replace("'fta_guide', 'other'", "'fta_guide', 'evidence', 'other'")
-    if new_sql == sql:
-        return
-    conn.execute("PRAGMA foreign_keys = OFF;")
-    conn.execute("ALTER TABLE uploaded_documents RENAME TO uploaded_documents_old;")
-    conn.execute(new_sql)
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(uploaded_documents_old);").fetchall()]
-    new_cols = {r[1] for r in conn.execute("PRAGMA table_info(uploaded_documents);").fetchall()}
-    keep = ", ".join(c for c in cols if c in new_cols)
-    conn.execute(f"INSERT INTO uploaded_documents ({keep}) SELECT {keep} FROM uploaded_documents_old;")
-    conn.execute("DROP TABLE uploaded_documents_old;")
-    conn.execute("PRAGMA foreign_keys = ON;")
 
 
 def init_db(db_path: Optional[Path] = None, force: bool = False) -> None:
@@ -631,7 +598,6 @@ def init_db(db_path: Optional[Path] = None, force: bool = False) -> None:
                     pass
 
             conn.executescript(schema_sql)
-            _sqlite_allow_evidence_type(conn)
             conn.execute(
                 "INSERT INTO businesses (id, name, trn) VALUES (1, 'Default Business', '100000000000003') ON CONFLICT(id) DO NOTHING;"
             )
@@ -802,10 +768,6 @@ def get_or_create_default_business(db_path: Optional[Path] = None) -> int:
 # Persistent Agent Memory: Chat History
 # ------------------------------------------------------------------------------
 
-# The web app turns this off: chat is a temporary workspace that is not kept after logout.
-CHAT_PERSISTENCE = True
-
-
 def save_chat_message(
     business_id: int,
     role: str,
@@ -819,8 +781,6 @@ def save_chat_message(
     approval_card_json: Optional[str] = None,
 ) -> int:
     """Persist a chat message for a business conversation."""
-    if not CHAT_PERSISTENCE and db_path is None:
-        return 0
     conn = get_db_connection(db_path=db_path, readonly=False)
     ts = timestamp or datetime.now().strftime("%H:%M")
     h_json = how_i_got_this_json if how_i_got_this_json is not None else (json.dumps(how_i_got_this) if how_i_got_this else None)
@@ -1008,7 +968,6 @@ def reset_db(db_path: Optional[Path] = None, confirm: bool = False) -> None:
         "vat_returns",
         "ledger_entries",
         "invoices",
-        "parked_rows",
         "uploaded_documents",
         "business_profile",
         "user_roles",
@@ -1052,18 +1011,5 @@ def reset_db(db_path: Optional[Path] = None, confirm: bool = False) -> None:
                 )
             except Exception:
                 pass
-    finally:
-        conn.close()
-
-
-def clear_chat_history(business_id: int, db_path: Optional[Path] = None) -> int:
-    """Delete the saved chat conversation for one business (memory notes are kept)."""
-    conn = get_db_connection(db_path=db_path, readonly=False)
-    try:
-        with conn:
-            set_tenant_context(conn, business_id)
-            cur = conn.cursor()
-            cur.execute("DELETE FROM chat_messages WHERE business_id = ?;", (business_id,))
-            return cur.rowcount or 0
     finally:
         conn.close()

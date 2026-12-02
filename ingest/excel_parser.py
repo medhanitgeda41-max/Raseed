@@ -1,4 +1,3 @@
-import re
 """Excel and CSV tabular purchase registers and ledger parser with enhanced column matching.
 
 Features:
@@ -130,64 +129,6 @@ CANONICAL_COLUMNS: Dict[str, List[str]] = {
         r"رقم.*ضريبة.*العميل",
     ],
 }
-
-# Scored header rules: (field, [patterns most specific first], [exclusions]).
-# A column goes to the field it matches best; one column per field.
-_FIELD_RULES: List[Tuple[str, List[str], List[str]]] = [
-    ("supplier_trn", [r"(supplier|vendor|seller|party).*(trn|tax\s*reg|vat\s*reg)", r"^trn\b", r"\btrn\b", r"vat\s*reg(istration)?\s*(no|number|#)?",
-                      r"tax\s*reg(istration)?\s*(no|number)", r"الرقم.*الضريبي", r"رقم.*التسجيل.*الضريبي"],
-     [r"customer|client|buyer|invoice|inv\b|bill"]),
-    ("customer_trn", [r"(customer|client|buyer).*(trn|tax\s*reg|vat\s*reg)", r"الرقم.*الضريبي.*للعميل"], []),
-    ("invoice_number", [r"(tax\s*)?invoice\s*(no|num|number|#|id|ref)", r"^inv\.?\s*(no|num|number|#)", r"(bill|doc(ument)?|voucher|receipt)\s*(no|num|number|#)",
-                        r"^invoice$", r"^ref(erence)?\.?\s*(no|number)?$", r"^(doc|bill|voucher)$", r"رقم.*الفاتورة", r"رقم.*المستند", r"رقم.*السند", r"الرقم.*المرجعي"],
-     [r"date|\bdt\b|amount|total|vat\s*amount|trn|tax\s*reg"]),
-    ("date", [r"(invoice|inv|bill|doc(ument)?|transaction|trans|posting|entry)\s*(date|dt)", r"date\s*of\s*(supply|issue|invoice)", r"tax\s*point",
-              r"^dated?$", r"^dt$", r"\bdate\b", r"تاريخ.*الفاتورة", r"تاريخ.*المستند", r"التاريخ", r"تاريخ"],
-     [r"due\s*date|period|update"]),
-    ("vat_amount", [r"^vat(\s*\(aed\)|\s*aed)?$", r"vat\s*(amount|amt|value)", r"(input|output)\s*(vat|tax)", r"vat\s*@?\s*5\s*%", r"tax\s*(amount|amt)",
-                    r"^tax(\s*\(aed\)|\s*aed)?$", r"\bvat\b", r"مبلغ.*الضريبة", r"قيمة.*الضريبة", r"ضريبة.*القيمة.*المضافة", r"الضريبة"],
-     [r"excl|excluding|before|incl|including|without|net|gross|total|reg|trn|no\.?$|number|رقم|قبل|شامل"]),
-    ("taxable_amount", [r"(amount|value|total)\s*(excl\.?|excluding|before|without|w/o)\s*(vat|tax)", r"(excl\.?|excluding|before)\s*(vat|tax)",
-                        r"taxable\s*(amount|value|supplies)?", r"net\s*(amount|value|total)?", r"sub\s*-?\s*total", r"base\s*amount",
-                        r"^amount(\s*\(aed\)|\s*aed)?$", r"المبلغ.*قبل.*الضريبة", r"المبلغ.*الخاضع", r"القيمة.*الخاضعة", r"الصافي"],
-     [r"incl|including|gross|grand|\bvat\s*amount"]),
-    ("total", [r"(amount|value|total)\s*(incl\.?|including|with)\s*(vat|tax)", r"(incl\.?|including)\s*(vat|tax)", r"grand\s*total", r"(invoice|bill)\s*total",
-               r"total\s*(amount|aed|\(aed\)|due|payable)?$", r"^gross(\s*amount)?$", r"amount\s*(due|payable)", r"الإجمالي", r"المجموع", r"شامل.*الضريبة"],
-     [r"excl|excluding|before|sub\s*-?\s*total|net|vat\s*amount|^vat"]),
-    ("supplier_name", [r"(supplier|vendor|seller|party|customer|client|buyer|payee)\s*(name)?$", r"^(name|company|party|particulars|description of party)$",
-                       r"(supplier|vendor|customer|client)\b", r"اسم.*المورد", r"المورد", r"اسم.*العميل", r"العميل", r"اسم.*الشركة"],
-     [r"trn|tax\s*reg|vat\s*reg|no\.?$|number|#|code|id$"]),
-]
-
-
-def _score_header(col: str, patterns: List[str], exclusions: List[str]) -> float:
-    c = " ".join(str(col).lower().replace("_", " ").split())
-    if any(re.search(x, c, re.I) for x in exclusions):
-        return 0.0
-    for i, pat in enumerate(patterns):
-        if re.search(pat, c, re.I):
-            return 100.0 - i * 5
-    return 0.0
-
-
-def scored_header_mapping(columns: List[str]) -> Dict[str, str]:
-    """Assign each field the column it matches best (highest score first, one column per field)."""
-    cands = []
-    for field, pats, excl in _FIELD_RULES:
-        for col in columns:
-            sc = _score_header(col, pats, excl)
-            if sc > 0:
-                cands.append((sc, field, col))
-    cands.sort(key=lambda x: -x[0])
-    mapping: Dict[str, str] = {}
-    used: Set[str] = set()
-    for sc, field, col in cands:
-        if field in mapping or col in used:
-            continue
-        mapping[field] = col
-        used.add(col)
-    return mapping
-
 
 # Plain alias list for SequenceMatcher fuzzy scoring
 CANONICAL_ALIASES: Dict[str, List[str]] = {
@@ -428,14 +369,8 @@ def guess_column_mapping(
     mapping: Dict[str, str] = {}
     matched_actual: Set[str] = set()
 
-    # 2. Stage 1: scored header rules (most specific pattern wins, with exclusions), then the
-    #    older first-match patterns only for fields still missing.
-    for canonical, actual in scored_header_mapping(clean_cols).items():
-        mapping[canonical] = actual
-        matched_actual.add(actual)
+    # 2. Stage 1: Exact / Regex pattern matching (English + Arabic)
     for canonical, patterns in CANONICAL_COLUMNS.items():
-        if canonical in mapping:
-            continue
         for actual in clean_cols:
             if actual in matched_actual:
                 continue
@@ -565,78 +500,53 @@ def parse_excel_register(
     business_id: Optional[int] = None,
     db_path: Optional[Path] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Parse an invoice register (CSV or Excel, every sheet) and return (records, unmapped_fields).
+    """Parse register file bytes (CSV or Excel) and return (records, unmapped_fields)."""
+    suffix = Path(filename).suffix.lower()
+    if suffix in [".xlsx", ".xls"]:
+        df = pd.read_excel(io.BytesIO(file_bytes))
+    else:
+        try:
+            df = pd.read_csv(io.BytesIO(file_bytes))
+        except Exception:
+            df = pd.read_csv(io.BytesIO(file_bytes), encoding="latin1")
 
-    * the header row is found automatically on every sheet
-    * a sheet of sales ("Output VAT", "Sales", customer columns) gives direction='sales'
-    * dates are normalised to ISO (day-first, as in the UAE), amounts like "1,250.00" are read
-    * rows without an invoice number and amounts (blank lines, totals, notes) are skipped
-    """
-    from ingest.table_loader import load_tables, is_sales_sheet
-    from ingest.invoice_reader import parse_date, to_number
-    from ingest.doc_classifier import _classify_columns
+    df.columns = [str(c).strip() for c in df.columns]
+    mapping, confidence, unmapped = guess_column_mapping(
+        columns=list(df.columns),
+        df=df,
+        business_id=business_id,
+        db_path=db_path,
+    )
+    if custom_mapping:
+        mapping.update(custom_mapping)
+        unmapped = [req for req in ["invoice_number", "date", "taxable_amount", "vat_amount"] if req not in mapping]
 
-    sheets = load_tables(file_bytes, filename)
     records: List[Dict[str, Any]] = []
-    all_unmapped: List[str] = []
-    usable = [(n, df) for n, df in sheets if _classify_columns(list(df.columns), len(df))["type"] == "register"]
-    if not usable and sheets:
-        usable = sheets[:1]
-    for sheet_name, df in usable:
-        df.columns = [str(c).strip() for c in df.columns]
-        mapping, confidence, unmapped = guess_column_mapping(columns=list(df.columns), df=df,
-                                                             business_id=business_id, db_path=db_path)
-        if custom_mapping:
-            mapping.update({k: v for k, v in custom_mapping.items() if v in df.columns})
-            unmapped = [r for r in ["invoice_number", "date", "taxable_amount", "vat_amount"] if r not in mapping]
-        all_unmapped += [u for u in unmapped if u not in all_unmapped]
-        sales = is_sales_sheet(sheet_name, list(df.columns))
-        cols_low = {c.lower(): c for c in df.columns}
-        party_col = mapping.get("supplier_name")
-        party_trn = mapping.get("supplier_trn")
-        if sales:
-            party_col = next((cols_low[c] for c in cols_low if re.search(r"customer|client|buyer", c) and "trn" not in c), party_col)
-            party_trn = next((cols_low[c] for c in cols_low if re.search(r"(customer|client|buyer).*trn|trn.*(customer|client)", c)), party_trn)
+    inv_col = mapping.get("invoice_number")
+    date_col = mapping.get("date")
+    taxable_col = mapping.get("taxable_amount")
+    vat_col = mapping.get("vat_amount")
+    total_col = mapping.get("total")
+    supplier_col = mapping.get("supplier_name")
+    trn_col = mapping.get("supplier_trn")
 
-        def cell(row, colname):
-            if not colname or colname not in row.index:
-                return None
-            v = row[colname]
-            return None if v is None or (isinstance(v, float) and pd.isna(v)) or str(v).strip().lower() in ("", "nan", "nat") else v
+    for _, row in df.iterrows():
+        taxable = float(row.get(taxable_col, 0.0)) if taxable_col and pd.notna(row.get(taxable_col)) else 0.0
+        vat = float(row.get(vat_col, 0.0)) if vat_col and pd.notna(row.get(vat_col)) else 0.0
+        total = float(row.get(total_col, 0.0)) if total_col and pd.notna(row.get(total_col)) else round(taxable + vat, 2)
 
-        for _, row in df.iterrows():
-            inv_no = cell(row, mapping.get("invoice_number"))
-            taxable = to_number(cell(row, mapping.get("taxable_amount")))
-            vat = to_number(cell(row, mapping.get("vat_amount")))
-            total = to_number(cell(row, mapping.get("total")))
-            if inv_no is None or (taxable is None and vat is None and total is None):
-                continue
-            if re.match(r"(?i)^(grand\s+)?(sub\s*-?\s*)?totals?\b", str(inv_no).strip()):
-                continue
-            if taxable is None and total is not None and vat is not None:
-                taxable = total - vat
-            if vat is None and taxable is not None and total is not None:
-                vat = total - taxable
-            taxable, vat = abs(taxable or 0.0), abs(vat or 0.0)
-            total = abs(total) if total is not None else round(taxable + vat, 2)
-            raw_date = cell(row, mapping.get("date"))
-            if hasattr(raw_date, "date") and not isinstance(raw_date, str):
-                d_iso = raw_date.date().isoformat() if hasattr(raw_date, "hour") else raw_date.isoformat()
-            else:
-                d_iso = parse_date(str(raw_date)) if raw_date is not None else None
-            party = cell(row, party_col)
-            trn = cell(row, party_trn)
-            trn = str(trn).split(".")[0].strip() if trn is not None else None
-            records.append({
-                "invoice_number": str(inv_no).strip(),
-                "date": d_iso or "",
-                "supplier_name": (str(party).strip() if party is not None else ("Customer" if sales else "Unknown Supplier")),
-                "supplier_trn": trn,
-                "taxable_amount": round(taxable, 2),
-                "vat_amount": round(vat, 2),
-                "total": round(total, 2),
-                "currency": "AED",
-                "direction": "sales" if sales else "purchase",
-                "description_lines": [f"From sheet '{sheet_name}'" if len(sheets) > 1 else "Commercial purchase"],
-            })
-    return records, all_unmapped
+        record = {
+            "invoice_number": str(row.get(inv_col, "")).strip() if inv_col else "",
+            "date": str(row.get(date_col, "")).strip() if date_col else "",
+            "supplier_name": str(row.get(supplier_col, "")).strip() if supplier_col else "Unknown Supplier",
+            "supplier_trn": str(row.get(trn_col, "")).strip() if trn_col and pd.notna(row.get(trn_col)) else None,
+            "taxable_amount": round(taxable, 2),
+            "vat_amount": round(vat, 2),
+            "total": round(total, 2),
+            "currency": "AED",
+            "direction": "purchase",
+            "description_lines": ["Commercial purchase"],
+        }
+        records.append(record)
+
+    return records, unmapped
