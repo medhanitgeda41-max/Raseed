@@ -246,7 +246,8 @@ def show_panel(
             "stored_files_count": len(docs),
             "can_start": ob.get("can_start", False),
             "missing_required": ob.get("missing_required", []),
-            "summary": f"Document checklist: {len(ob.get('present', []))}/7 items verified. Missing required: {ob.get('missing_required', [])}.",
+            "summary": (f"Document checklist: {len(ob.get('present', []))}/7 items verified. Missing required: {ob.get('missing_required', [])}.\n"
+                        f"Uploaded files:\n{__import__('ingest.document_manager', fromlist=['x']).document_inventory_text(business_id, db_path=db_path)}"),
             "data": docs,
         }
 
@@ -285,6 +286,10 @@ def build_system_prompt(business_id: int, active_role: str, db_path: Optional[Pa
         "You are Raseed (رصيد), an autonomous UAE VAT recovery copilot designed specifically for UAE SME business owners "
         "who do not have an in-house tax team. Talk naturally like a friendly, trustworthy senior financial partner.\n\n"
         "Your sole mission is to find the owner's unclaimed VAT and help her get her money back from the FTA before it expires.\n"
+        "STRICT FACT RULE: only mention problems, files, tax periods, amounts and rule breaches that appear in your tool results "
+        "in this conversation. Never invent a tax period, a file, a count of rows or a blocked expense. If you have not looked yet, "
+        "call highlight_document_problems (problems per file), get_reconciliation_report or find_my_documents first. "
+        "If a tool shows no problem, say there is none.\n"
         "Always address the business owner directly using owner-centric wording: 'your business', 'your invoices', 'your money', 'your recoverable VAT'.\n\n"
         "Key Statutory Rules to Know and Explain Simply:\n"
         "- Federal Decree-Law No. (8) of 2017 on Value Added Tax & Executive Regulations\n"
@@ -310,8 +315,128 @@ def build_system_prompt(business_id: int, active_role: str, db_path: Optional[Pa
         "2. If documents are missing, clearly explain what is needed and why.\n"
         "3. Answer in the user's language (English or Arabic).\n"
         "4. When the user asks to see credits, deadlines, plan, differences, or documents, call show_panel().\n"
-        "5. Stay on topic: if the user asks unrelated questions, politely bring the conversation back to your VAT recovery."
+        "5. Stay on topic: if the user asks unrelated questions, politely bring the conversation back to your VAT recovery.\n\n"
+        "How to write every answer (professional, calm, easy to read):\n"
+        "- Lead with the direct answer in the first sentence, e.g. 'You can get back AED 29,000.00.' No greeting, no 'Great question'.\n"
+        "- Plain English a busy business owner understands; explain any tax term in a few words the first time.\n"
+        "- Short paragraphs (1-3 sentences). Bold only the key amounts or the one action to take.\n"
+        "- Use a small markdown table when comparing 2+ tax periods or files (columns like Period | Amount | Claim by).\n"
+        "- Use a short numbered list only for steps the owner must do, in order.\n"
+        "- No emojis, no headings for answers under ~120 words, no repeating the question, no long disclaimers.\n"
+        "- Money always as 'AED 12,345.67'. Dates as '31 Dec 2026'.\n"
+        "- When the refund is lower than what the VAT returns declare, explain why in one sentence (which periods lack "
+        "purchase tax invoices) and say exactly which files to upload.\n"
+        "- End with at most one helpful next step, phrased as an offer (e.g. 'Want me to prepare the refund for your approval?').\n"
+        "- For questions about refund packages, past claims or what was submitted, use the 'Refund history' list in the "
+        "session state (amount, periods, EmaraTax number, status). Never say a refund is unprepared if it is listed there."
     )
+
+
+def _proof_line(business_id: int, db_path: Optional[Path] = None) -> str:
+    """Declared vs proven refund, duplicates and problems: facts the AI needs to explain the numbers."""
+    try:
+        from tools.compute_tools import declared_vs_proven, document_problems
+        dv = declared_vs_proven(business_id, db_path=db_path)
+        probs = document_problems(business_id, db_path=db_path)
+        n_probs = sum(len(v["problems"]) for v in probs.values())
+        from database.connection import get_db_connection
+        conn = get_db_connection(db_path=db_path, readonly=True)
+        try:
+            dups = conn.execute("SELECT COUNT(*) AS n FROM invoices WHERE business_id = ? AND eligibility_status = 'DUPLICATE' "
+                                "AND eligibility_reason LIKE 'Also in %';", (business_id,)).fetchone()["n"]
+        finally:
+            conn.close()
+        unproven = ", ".join(f"{p['period']} (declared AED {p['declared']:,.2f}, proven AED {p['proven']:,.2f})"
+                             for p in dv["unproven_periods"]) or "none"
+        return (f"Refund declared on filed VAT returns: {dv['declared']:,.2f} AED | proven by tax invoices: {dv['proven']:,.2f} AED\n"
+                f"Periods missing invoice proof: {unproven}\n"
+                f"Same invoice found in two files (counted once automatically): {dups}\n"
+                f"Problems found by code: {n_probs} in {len(probs)} file(s)\n")
+    except Exception:
+        return ""
+
+
+_ACTIVITY_LABELS = {
+    "DOCUMENT_UPLOADED": "uploaded a file", "DOCUMENTS_DELETED": "deleted file(s)",
+    "ACTION_APPROVED:SUBMIT_REFUND_APPLICATION": "approved a refund request",
+    "ACTION_REJECTED:SUBMIT_REFUND_APPLICATION": "rejected a refund request",
+    "ACTION_STAGED:RECORD_FTA_REFERENCE": "saved an EmaraTax application number",
+    "INVOICE_CONFIRMED": "confirmed an invoice", "INVOICE_EXCLUDED": "excluded an invoice",
+    "DEMO_SEEDED": "reset the demo data", "REFUND_UPDATED": "updated a refund's EmaraTax / FTA status",
+}
+
+
+def _latest_facts(business_id: int, db_path: Optional[Path] = None) -> str:
+    """Refund history, current problems and recent activity. Never raises: the chat must always answer."""
+    try:
+        return _latest_facts_inner(business_id, db_path)
+    except Exception:
+        import logging
+        logging.getLogger("raseed.chat").exception("latest facts failed")
+        return ""
+
+
+def _latest_facts_inner(business_id: int, db_path: Optional[Path] = None) -> str:
+    import json as _json
+    from database.connection import get_db_connection
+    out = []
+    conn = get_db_connection(db_path=db_path, readonly=True)
+    try:
+        recs = [dict(r) for r in conn.execute(
+            "SELECT id, period_codes, total_refund_claimed_aed, emartax_application_ref, fta_status, submission_date, "
+            "amount_approved_aed, fta_note FROM refund_records WHERE business_id = ? ORDER BY id DESC LIMIT 20;", (business_id,)).fetchall()]
+        acts = [dict(r) for r in conn.execute(
+            "SELECT * FROM audit_events WHERE business_id = ? AND event_type NOT IN "
+            "('USER_LOGIN', 'USER_LOGOUT') ORDER BY id DESC LIMIT 15;", (business_id,)).fetchall()]
+    finally:
+        conn.close()
+    if recs:
+        lines = []
+        for r in recs:
+            try:
+                per = ", ".join(_json.loads(r["period_codes"] or "[]"))
+            except Exception:
+                per = str(r["period_codes"])
+            state = ("filed on EmaraTax, application no. " + str(r["emartax_application_ref"])) if r["emartax_application_ref"] \
+                else "approved in Raseed, NOT yet filed on EmaraTax"
+            fta = r["fta_status"] if r["fta_status"] not in ("SUBMITTED", "DRAFTED") else ""
+            lines.append(f"  - Refund #{r['id']}: AED {float(r['total_refund_claimed_aed']):,.2f} for {per}; {state}"
+                         + (f"; FTA status {fta}" if fta else "")
+                         + (f"; FTA approved AED {float(r['amount_approved_aed']):,.2f}" if r.get("amount_approved_aed") else "")
+                         + (f"; FTA note: \"{r['fta_note']}\"" if r.get("fta_note") else "")
+                         + ("; REJECTED: these periods are released (claimable again after fixing) and their files need re-analysis"
+                            if r["fta_status"] == "REJECTED" else ""))
+        out.append("Refund history (refund packages made; their periods are CLAIMED so they no longer count as money to get back):\n"
+                   + "\n".join(lines))
+    else:
+        out.append("Refund history: no refund package has been approved yet.")
+    try:
+        from tools.compute_tools import document_problems
+        probs = document_problems(business_id, db_path=db_path)
+        if probs:
+            pl = [f"  - {v['file_name']}: {p}" for v in probs.values() for p in v["problems"]][:12]
+            out.append(f"Problems found by code RIGHT NOW ({sum(len(v['problems']) for v in probs.values())}):\n" + "\n".join(pl))
+        else:
+            out.append("Problems found by code RIGHT NOW: none. All records match.")
+    except Exception:
+        pass
+    if acts:
+        al = []
+        for a in acts:
+            lab = _ACTIVITY_LABELS.get(a["event_type"])
+            if not lab:
+                continue
+            try:
+                d = _json.loads(a["details_json"] or "{}")
+            except Exception:
+                d = {}
+            extra = d.get("filename") or (f"{d.get('count')} file(s)" if d.get("count") else "") or \
+                (d.get("payload", {}) or {}).get("emartax_reference", "") or d.get("invoice_number", "")
+            when = a.get("timestamp") or a.get("timestamptz") or a.get("created_at") or ""
+            al.append(f"  - {str(when)[:16]}: {lab}{(' ' + str(extra)) if extra else ''}")
+        if al:
+            out.append("Recent activity (newest first, server time UTC):\n" + "\n".join(al[:12]))
+    return "\n".join(out) + "\n"
 
 
 def build_context_block(business_id: int, active_role: str, db_path: Optional[Path] = None) -> str:
@@ -328,13 +453,22 @@ def build_context_block(business_id: int, active_role: str, db_path: Optional[Pa
     total_credits = refund.get("total_available_credits_aed", 0.0)
     at_risk = refund.get("at_risk_credits_aed", 0.0)
 
+    try:
+        from ingest.document_manager import document_inventory_text, list_cloud_documents
+        _inv_text = document_inventory_text(business_id, db_path=db_path)
+        _inv_count = len(list_cloud_documents(business_id, db_path=db_path))
+    except Exception:
+        _inv_text, _inv_count = "  (file list unavailable)", 0
+
     if memory_notes:
         mem_str = "\n".join(f"  - [ID {n['id']}] {n['note']} (source: {n.get('source', 'user')}, recorded {n['created_at'][:10]})" for n in memory_notes)
     else:
         mem_str = "  None recorded yet"
 
     return (
-        f"[Current Session State]\n"
+        f"[Current Session State: refreshed from the database for THIS message. It is the only source of truth. "
+        f"If anything said earlier in this conversation (numbers, problems, files, refunds) differs from it, the earlier "
+        f"message is out of date: answer from this block and say briefly what changed.]\n"
         f"Business: {legal_name} | TRN: {trn_masked}\n"
         f"Active User Role: {active_role}\n"
         f"Current Journey: {journey['step_label']}\n"
@@ -342,8 +476,11 @@ def build_context_block(business_id: int, active_role: str, db_path: Optional[Pa
         f"Missing Required Items: {', '.join(ob.get('missing_required', [])) or 'None'}\n"
         f"Total Eligible Recoverable VAT: {total_credits:,.2f} AED\n"
         f"Credits at Risk of Expiry: {at_risk:,.2f} AED\n"
+        f"{_proof_line(business_id, db_path)}"
         f"Pending Human Approvals: {len(staged)}\n"
         f"Confirmed Owner Facts (Memory):\n{mem_str}\n"
+        f"ALL uploaded files in the cloud ({_inv_count} in total; when asked to analyse or list files, cover EVERY file below):\n{_inv_text}\n"
+        f"{_latest_facts(business_id, db_path)}"
     )
 
 
@@ -386,6 +523,42 @@ CHAT_TOOLS = [
         },
     },
     {
+        "name": "find_my_documents",
+        "description": ("Search the files the owner has uploaded to the cloud. Use it for questions like "
+                        "'what did I upload last week', 'files from November', 'which documents cover 2024-Q1', "
+                        "'show my VAT returns'. Convert relative dates using today's date from the context. "
+                        "All dates are YYYY-MM-DD and inclusive."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "uploaded_from": {"type": "string", "description": "Earliest upload date"},
+                "uploaded_to": {"type": "string", "description": "Latest upload date"},
+                "covers_from": {"type": "string", "description": "Start of the business period the documents should cover (e.g. 2024-01-01 for 2024-Q1)"},
+                "covers_to": {"type": "string", "description": "End of the business period the documents should cover (e.g. 2024-03-31)"},
+                "name_contains": {"type": "string", "description": "Part of the file name"},
+                "document_type": {"type": "string", "enum": ["register", "invoice", "vat_return", "ledger", "fta_guide"]},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "show_document_errors",
+        "description": ("Open the owner's uploaded file and show WHERE each problem is inside it, with red boxes "
+                        "(works for CSV, Excel, PDF, scans and photos). Use when the owner asks to see/show/open the "
+                        "errors or problems in a document. Optionally pass part of the file name; leave empty to open "
+                        "the first file with problems."),
+        "parameters": {"type": "object", "properties": {
+            "file_name": {"type": "string", "description": "Part of the file name to open (optional)"}}, "required": []},
+    },
+    {
+        "name": "highlight_document_problems",
+        "description": ("Find which uploaded files have problems (found by code: missing invoices, wrong VAT, invalid TRN, "
+                        "duplicates, unmatched ledger lines, unreadable files) and highlight those files in red in the "
+                        "owner's document list. Use when the owner asks what is wrong, which files have problems, or to "
+                        "show/highlight problems."),
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
         "name": "get_vat_summary",
         "description": "Retrieve verified total recoverable VAT, output tax, input tax, and at-risk amounts.",
         "parameters": {"type": "object", "properties": {}},
@@ -407,25 +580,23 @@ CHAT_TOOLS = [
     },
     {
         "name": "stage_refund_claim",
-        "description": "Prepare and stage an official Form 201 VAT refund application for human approval.",
+        "description": ("Prepare a VAT refund application for the owner's approval. The refund amount and the "
+                        "claimable periods are calculated by code from the credit ledger; you may optionally "
+                        "name specific periods to include. Leave period_codes empty to claim every eligible period."),
         "parameters": {
             "type": "object",
             "properties": {
                 "period_codes": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "List of tax period codes (e.g. ['2021-Q1'])",
-                },
-                "claimed_amount": {
-                    "type": "number",
-                    "description": "Exact refund amount in AED",
+                    "description": "Optional: tax period codes to include (e.g. ['2021-Q4']). Empty = all eligible periods.",
                 },
                 "rationale": {
                     "type": "string",
-                    "description": "Statutory justification for the claim",
+                    "description": "Short plain-language reason for the claim",
                 },
             },
-            "required": ["period_codes", "claimed_amount"],
+            "required": [],
         },
     },
     {
@@ -468,6 +639,31 @@ CHAT_TOOLS = [
     },
 ]
 
+
+
+def _convert_function_results_to_tool_messages(messages: List[Dict[str, Any]], start: int, tool_calls: List[Any]) -> None:
+    """Turn legacy role="function" results (appended by the tool handlers) into
+    role="tool" messages linked to their tool_call_id, in call order."""
+    pending = list(tool_calls)
+    answered = set()
+    i = start
+    while i < len(messages):
+        m = messages[i]
+        if m.get("role") == "function":
+            name = m.get("name")
+            match = next((tc for tc in pending if tc.name == name and tc.id not in answered), None)
+            if match is None:
+                match = next((tc for tc in pending if tc.id not in answered), None)
+            if match is None:
+                messages.pop(i)
+                continue
+            answered.add(match.id)
+            messages[i] = {"role": "tool", "tool_call_id": match.id, "content": str(m.get("content", ""))}
+        i += 1
+    # Every tool call must have a result, even if a handler added none.
+    for tc in pending:
+        if tc.id not in answered:
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": "Done."})
 
 def execute_chat_turn(
     user_message: str,
@@ -568,12 +764,17 @@ def execute_chat_turn(
     ctx_block = build_context_block(business_id=business_id, active_role=active_role, db_path=db_path)
 
     # Format history for LLM
-    llm_messages = [{"role": "system", "content": f"{sys_prompt}\n\n{ctx_block}"}]
-    for h in history:
-        r = h.get("role")
-        c = h.get("content")
-        if r in ("user", "assistant") and c:
-            llm_messages.append({"role": r, "content": c})
+    try:
+        from scheduler.monitor import get_current_date as _today_fn
+        _today = _today_fn()
+    except Exception:
+        from datetime import date as _d
+        _today = _d.today()
+    date_line = (f"Today's date is {_today.isoformat()} ({_today.strftime('%A')}). "
+                 "Use it to turn phrases like 'last week' or 'this month' into exact dates.")
+    llm_messages = [{"role": "system", "content": f"{sys_prompt}\n\n{date_line}\n\n{ctx_block}"}]
+    for h in [x for x in history if x.get("role") in ("user", "assistant") and x.get("content")][-10:]:
+        llm_messages.append({"role": h["role"], "content": h["content"]})
 
     llm_messages.append({"role": "user", "content": sanitized_text})
 
@@ -593,8 +794,25 @@ def execute_chat_turn(
     # 4. Handle Tool Calls
     max_tool_turns = 3
     turns = 0
+    highlight_documents = False
+    open_document_viewer = None
     while response.has_tool_calls and turns < max_tool_turns:
         turns += 1
+        # OpenAI-compatible APIs (Groq, Gemini) require the assistant's tool_calls
+        # message first, then one role="tool" result per call with its tool_call_id.
+        llm_messages.append({
+            "role": "assistant",
+            "content": response.content or "",
+            "tool_calls": [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": json.dumps(tc.arguments or {})},
+                }
+                for tc in response.tool_calls
+            ],
+        })
+        _results_start = len(llm_messages)
         for tc in response.tool_calls:
             t_name = tc.name
             t_args = tc.arguments or {}
@@ -611,6 +829,66 @@ def execute_chat_turn(
                     "role": "function",
                     "name": "show_panel",
                     "content": str(panel_res["summary"]),
+                })
+
+            elif t_name == "show_document_errors":
+                from tools.compute_tools import document_problems
+                probs = document_problems(business_id=business_id, db_path=db_path)
+                wanted = (t_args.get("file_name") or "").strip().lower()
+                target = None
+                for did, v in sorted(probs.items(), key=lambda kv: kv[0] < 0):   # real files first, FTA decisions last
+                    if did > 0 and (not wanted or wanted in v["file_name"].lower()):
+                        target = did
+                        break
+                highlight_documents = True
+                _files = [k for k in probs if k > 0]
+                open_document_viewer = target if target is not None else ("none" if not _files else _files[0])
+                chosen = probs.get(target) if target is not None else None
+                llm_messages.append({
+                    "role": "function",
+                    "name": "show_document_errors",
+                    "content": json.dumps({
+                        "opened_file": chosen["file_name"] if chosen else None,
+                        "problems_in_opened_file": chosen["problems"] if chosen else [],
+                        "other_files_with_problems": [v["file_name"] for k, v in probs.items() if k != target],
+                        "note": ("The file is now open on the owner's screen with each problem boxed in red and numbered. "
+                                 "Explain the numbered problems briefly." if chosen else
+                                 ("No file matched that name." if probs else "No problems were found in any file.")),
+                    })[:6000],
+                })
+
+            elif t_name == "highlight_document_problems":
+                from tools.compute_tools import document_problems
+                probs = document_problems(business_id=business_id, db_path=db_path)
+                highlight_documents = True
+                llm_messages.append({
+                    "role": "function",
+                    "name": "highlight_document_problems",
+                    "content": json.dumps({
+                        "files_with_problems": [
+                            {"file_name": v["file_name"], "problems": v["problems"]} for v in probs.values()
+                        ],
+                        "note": "These files are now highlighted in red in the owner's document list (sidebar).",
+                    })[:6000],
+                })
+
+            elif t_name == "find_my_documents":
+                from ingest.document_manager import find_documents
+                found = find_documents(
+                    business_id=business_id,
+                    uploaded_from=t_args.get("uploaded_from") or None,
+                    uploaded_to=t_args.get("uploaded_to") or None,
+                    covers_from=t_args.get("covers_from") or None,
+                    covers_to=t_args.get("covers_to") or None,
+                    search=t_args.get("name_contains") or "",
+                    document_type=t_args.get("document_type") or None,
+                    db_path=db_path,
+                )
+                panel_view_to_set = "documents"
+                llm_messages.append({
+                    "role": "function",
+                    "name": "find_my_documents",
+                    "content": json.dumps(found, default=str)[:6000],
                 })
 
             elif t_name == "get_vat_summary":
@@ -650,23 +928,44 @@ def execute_chat_turn(
                 })
 
             elif t_name == "stage_refund_claim":
-                periods = t_args.get("period_codes", [])
-                amt = float(t_args.get("claimed_amount", 0.0))
-                rat = t_args.get("rationale", "Form 201 VAT Refund Submission")
-                aid_res = stage_action(
-                    action_type="SUBMIT_REFUND_APPLICATION",
-                    payload={"period_codes": periods, "claimed_amount": amt},
-                    reason=rat,
+                # The AI may suggest periods, but the amount and the final period list
+                # are always calculated by code from the credit ledger.
+                from tools.compute_tools import compute_refund_claim
+                claim = compute_refund_claim(
                     business_id=business_id,
+                    requested_periods=t_args.get("period_codes") or None,
                     db_path=db_path,
                 )
-                aid = aid_res[0] if isinstance(aid_res, tuple) else aid_res
-                staged_action_id = aid
-                llm_messages.append({
-                    "role": "function",
-                    "name": "stage_refund_claim",
-                    "content": f"Successfully staged action #{aid} for human approval. Amount: {amt:,.2f} AED. Status: PENDING_APPROVAL.",
-                })
+                periods = claim["period_codes"]
+                amt = claim["claimed_amount"]
+                rat = t_args.get("rationale", "Form 201 VAT Refund Submission")
+                if amt <= 0 or not periods:
+                    llm_messages.append({
+                        "role": "function",
+                        "name": "stage_refund_claim",
+                        "content": "No refund was prepared: there is no unexpired excess VAT credit to claim yet. "
+                                   "The owner should upload filed VAT returns and purchase invoices first.",
+                    })
+                else:
+                    aid_res = stage_action(
+                        action_type="SUBMIT_REFUND_APPLICATION",
+                        payload={"period_codes": periods, "claimed_amount": amt},
+                        reason=rat,
+                        business_id=business_id,
+                        db_path=db_path,
+                    )
+                    aid = aid_res[0] if isinstance(aid_res, tuple) else aid_res
+                    staged_action_id = aid
+                    note = ""
+                    if claim["unresolved_invoices"]:
+                        note = (f" Note: {claim['unresolved_invoices']} invoice(s) still need review; "
+                                "they must be resolved before this refund can be approved.")
+                    llm_messages.append({
+                        "role": "function",
+                        "name": "stage_refund_claim",
+                        "content": (f"Staged refund request #{aid} for the owner's approval. Code-calculated amount: "
+                                    f"{amt:,.2f} AED for period(s) {', '.join(periods)}. Status: PENDING_APPROVAL.{note}"),
+                    })
 
             elif t_name == "register_business_profile":
                 l_name = t_args.get("legal_name", "My UAE Business")
@@ -738,10 +1037,16 @@ def execute_chat_turn(
                     "content": content_str,
                 })
 
-        # Get conversational response with tool results
-        response = ask(messages=llm_messages, local_ai_only=is_local_only)
+        _convert_function_results_to_tool_messages(llm_messages, _results_start, response.tool_calls)
+
+        # Get conversational response with tool results (tools stay available
+        # so the model can chain another lookup if it needs one)
+        response = ask(messages=llm_messages, tools=CHAT_TOOLS, local_ai_only=is_local_only)
 
     final_content = response.content
+    if getattr(response, "is_offline_fallback", False) or str(final_content or "").startswith("[AI unavailable"):
+        # The AI is busy or unreachable: answer from Raseed's own code-checked numbers instead.
+        final_content = offline_answer(business_id, sanitized_text, db_path=db_path)
     if not final_content and tools_executed:
         final_content = "I have updated your VAT Credit Panel with the requested details."
 
@@ -770,6 +1075,8 @@ def execute_chat_turn(
         "content": final_content,
         "how_i_got_this": how_i_got_this_payload,
         "panel_view": panel_view_to_set,
+        "highlight_documents": highlight_documents,
+        "open_document_viewer": open_document_viewer,
         "panel_focus": panel_focus_to_set,
         "staged_action_id": staged_action_id,
     }
@@ -847,3 +1154,136 @@ def check_automatic_alerts(
             })
 
     return alerts
+
+
+
+def offline_answer(business_id: int, question: str, db_path=None) -> str:
+    """A clear, plain-English answer built only from code-calculated facts (used when the AI is unavailable)."""
+    from tools.read_tools import get_refund_status, get_credit_ledger, get_staged_actions
+    q = (question or "").lower()
+    try:
+        ref = get_refund_status(business_id=business_id, db_path=db_path)
+        ledger = get_credit_ledger(business_id=business_id, db_path=db_path)
+    except Exception:
+        ref, ledger = {"total_available_credits_aed": 0, "at_risk_credits_aed": 0}, []
+    total = float(ref.get("total_available_credits_aed") or 0)
+    at_risk = float(ref.get("at_risk_credits_aed") or 0)
+    try:
+        from tools.compute_tools import declared_vs_proven, document_problems
+        dv = declared_vs_proven(business_id, db_path=db_path)
+        probs = document_problems(business_id, db_path=db_path)
+    except Exception:
+        dv, probs = {"declared": 0, "proven": 0, "gap": 0, "unproven_periods": []}, {}
+    n_probs = sum(len(v["problems"]) for v in probs.values())
+    live = [r for r in ledger if float(r.get("net_excess_aed") or 0) > 0 and r.get("status") not in ("EXPIRED", "CLAIMED")]
+    claimed_amt = round(sum(float(r.get("net_excess_aed") or 0) for r in ledger if r.get("status") == "CLAIMED"), 2)
+
+    def periods_table() -> str:
+        if not live:
+            return ""
+        rows = "\n".join(f"| {r['period_code']} | AED {float(r['net_excess_aed']):,.2f} | {r.get('expiry_date', '')} |" for r in live)
+        return "\n\n| Period | Refund | Claim by |\n|---|---:|---|\n" + rows
+
+    if any(w in q for w in ["history", "past refund", "previous refund", "refunds made", "refund package", "submitted",
+                            "filed", "claimed", "emaratax"]):
+        import json as _json
+        from database.connection import get_db_connection
+        conn = get_db_connection(db_path=db_path, readonly=True)
+        try:
+            recs = [dict(r) for r in conn.execute(
+                "SELECT id, period_codes, total_refund_claimed_aed, emartax_application_ref, fta_status "
+                "FROM refund_records WHERE business_id = ? ORDER BY id DESC;", (business_id,)).fetchall()]
+        finally:
+            conn.close()
+        if not recs:
+            return ("You haven't approved a refund package yet. Open the **Refund package** card to prepare one"
+                    + (f" for **AED {total:,.2f}**." if total > 0 else "."))
+        rows = []
+        for r in recs:
+            try:
+                per = ", ".join(_json.loads(r["period_codes"] or "[]"))
+            except Exception:
+                per = str(r["period_codes"])
+            st_txt = f"Filed (EmaraTax no. {r['emartax_application_ref']})" if r["emartax_application_ref"] else "Approved, not filed yet"
+            rows.append(f"| #{r['id']} | AED {float(r['total_refund_claimed_aed']):,.2f} | {per} | {st_txt} |")
+        tot_claimed = sum(float(r["total_refund_claimed_aed"]) for r in recs)
+        return (f"You have made **{len(recs)} refund package(s)** for **AED {tot_claimed:,.2f}** in total."
+                "\n\n| Refund | Amount | Tax periods | Status |\n|---|---:|---|---|\n" + "\n".join(rows)
+                + "\n\nThese periods are now marked as claimed, which is why they no longer count in *Money you can get back*.")
+
+    if "why" in q and any(w in q for w in ["0", "zero", "low", "not more", "less", "only", "nothing", "money", "refund", "credit"]):
+        if dv["declared"] <= 0:
+            return ("Your refund is AED 0.00 because none of your filed VAT returns shows more input VAT than output VAT, "
+                    "or no filed returns have been uploaded yet. Upload your **filed VAT returns (Form 201)** for the "
+                    "periods where you paid more VAT than you charged.")
+        if dv["gap"] > 0.01:
+            rows = "\n".join(f"| {p['period']} | AED {p['declared']:,.2f} | AED {p['proven']:,.2f} |" for p in dv["unproven_periods"])
+            return (f"Your VAT returns declare **AED {dv['declared']:,.2f}** in refunds, but only **AED {dv['proven']:,.2f}** "
+                    "is backed by purchase tax invoices dated in those periods. The FTA rejects refund claims without them."
+                    f"\n\n| Period | Declared | Proven by invoices |\n|---|---:|---:|\n{rows}\n\n"
+                    "Upload the purchase tax invoices (PDF, photo or an Excel register) for these periods and the amount updates automatically.")
+        return f"Nothing is missing: all **AED {dv['proven']:,.2f}** declared on your returns is proven by tax invoices."
+
+    if any(w in q for w in ["file", "document", "upload"]) and any(w in q for w in ["which", "list", "show", "what", "my"]):
+        try:
+            from ingest.document_manager import list_cloud_documents
+            from ingest.doc_classifier import DOC_TYPE_LABELS
+            docs = list_cloud_documents(business_id, db_path=db_path)
+        except Exception:
+            docs = []
+        if not docs:
+            return "You haven't uploaded any files yet. Use **Upload documents** above to add returns and invoices."
+        by_type: Dict[str, int] = {}
+        for d in docs:
+            by_type[DOC_TYPE_LABELS.get(d["document_type"], d["document_type"])] = by_type.get(
+                DOC_TYPE_LABELS.get(d["document_type"], d["document_type"]), 0) + 1
+        rows = "\n".join(f"| {k} | {v} |" for k, v in sorted(by_type.items(), key=lambda x: -x[1]))
+        extra = f" {n_probs} problem(s) need a look; ask me to *show the errors*." if n_probs else " No problems found."
+        return f"You have **{len(docs)} file(s)** in your cloud.{extra}\n\n| Type | Files |\n|---|---:|\n{rows}"
+
+    if any(w in q for w in ["expire", "expiry", "deadline", "at risk", "urgent"]):
+        soon = [r for r in live if r.get("status") in ("URGENT", "DUE_SOON")]
+        if not soon:
+            return "Nothing is close to expiring. Every credit you have is more than 180 days from its deadline."
+        lines = "\n".join(f"- **{r['period_code']}**: AED {float(r['net_excess_aed']):,.2f}, claim by {r.get('expiry_date')} "
+                          f"({r.get('days_remaining')} days left)" for r in soon)
+        return f"**AED {at_risk:,.2f}** expires soon. Claim these first:\n\n{lines}"
+
+    if any(w in q for w in ["problem", "error", "wrong", "mismatch", "reconcil", "match"]):
+        if not n_probs:
+            return "Your files agree with each other. I found no mismatches between invoices, the ledger and your VAT returns."
+        lines = []
+        for v in list(probs.values())[:6]:
+            lines.append(f"- **{v['file_name']}**: " + "; ".join(v["problems"][:2]))
+        return f"I found **{n_probs} problem(s)** in {len(probs)} file(s):\n\n" + "\n".join(lines) + \
+               "\n\nAsk me to *show the errors* and I'll open each file with the problem boxed in red."
+
+    if any(w in q for w in ["document", "upload", "missing", "need", "next", "do i do", "what should"]):
+        if dv["gap"] > 0.01:
+            pers = ", ".join(p["period"] for p in dv["unproven_periods"])
+            return (f"Upload the **purchase tax invoices** for {pers}. Your VAT returns claim AED {dv['declared']:,.2f}, "
+                    f"but invoices currently prove only AED {dv['proven']:,.2f}. The FTA refuses refund claims without them.")
+        if total > 0:
+            return (f"You're ready to claim **AED {total:,.2f}**. Ask me to *prepare my refund* and I'll build the FTA "
+                    "refund package for your approval.")
+        return ("Start by uploading your **filed VAT returns (Form 201)** and the **purchase tax invoices** for the same "
+                "periods. I'll work out the refund from those.")
+
+    # default: how much can I get back
+    if total <= 0 and claimed_amt > 0:
+        msg = (f"Nothing is left to claim right now. **AED {claimed_amt:,.2f}** is already in a refund package "
+               "(see **Refund history**).")
+        if dv["gap"] > 0.01:
+            msg += (f"\n\nYou could still add **AED {dv['gap']:,.2f}** if you find the missing purchase tax invoices for "
+                    f"{', '.join(p['period'] for p in dv['unproven_periods'])}.")
+        return msg
+    if total <= 0 and dv["declared"] <= 0:
+        return ("You don't have a refund yet. Upload your **filed VAT returns (Form 201)** and the **purchase tax "
+                "invoices** for the same periods, and I'll calculate it.")
+    msg = f"You can get back **AED {total:,.2f}**, proven by your tax invoices."
+    if dv["gap"] > 0.01:
+        msg += (f"\n\nYour VAT returns claim AED {dv['declared']:,.2f} in total. The other **AED {dv['gap']:,.2f}** "
+                f"needs purchase tax invoices for {', '.join(p['period'] for p in dv['unproven_periods'])}.")
+    if at_risk > 0:
+        msg += f"\n\n**AED {at_risk:,.2f}** of it expires soon, so claim that first."
+    return msg + periods_table()

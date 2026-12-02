@@ -76,13 +76,26 @@ CREATE TABLE IF NOT EXISTS uploaded_documents (
     file_hash TEXT NOT NULL,
     original_filename TEXT NOT NULL,
     storage_path TEXT NOT NULL,
-    document_type TEXT NOT NULL CHECK(document_type IN ('invoice', 'register', 'vat_return', 'ledger', 'fta_guide', 'other')),
+    document_type TEXT NOT NULL CHECK(document_type IN ('invoice', 'register', 'vat_return', 'ledger', 'fta_guide', 'evidence', 'other')),
     file_size_bytes INTEGER NOT NULL,
     mime_type TEXT NOT NULL,
     extracted_text TEXT,
+    included_in_analysis INTEGER NOT NULL DEFAULT 1,
+    reader_version INTEGER NOT NULL DEFAULT 0,
     uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(business_id, file_hash)
 );
+
+-- 4b. Rows set aside while their document is excluded from the analysis
+CREATE TABLE IF NOT EXISTS parked_rows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    business_id INTEGER NOT NULL DEFAULT 1 REFERENCES businesses(id) ON DELETE CASCADE,
+    document_id INTEGER NOT NULL,
+    table_name TEXT NOT NULL,
+    row_json TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_parked_rows_doc ON parked_rows(business_id, document_id);
 
 -- 5. Invoices
 CREATE TABLE IF NOT EXISTS invoices (
@@ -209,7 +222,9 @@ CREATE TABLE IF NOT EXISTS refund_records (
     submission_date TEXT,
     fta_status TEXT NOT NULL DEFAULT 'DRAFTED' CHECK(fta_status IN ('DRAFTED', 'SUBMITTED', 'IN_REVIEW', 'ADDITIONAL_INFO_REQUESTED', 'APPROVED', 'REJECTED')),
     fta_decision_date TEXT,
-    amount_approved_aed REAL
+    amount_approved_aed REAL,
+    approved_at TEXT,
+    fta_note TEXT
 );
 
 -- 12. Credit Allocations (Anti-Double Counting Mechanism)

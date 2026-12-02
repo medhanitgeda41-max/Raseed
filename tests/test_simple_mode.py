@@ -81,7 +81,7 @@ def test_normal_mode_view_support(test_db):
 
 
 def test_simple_mode_3_big_numbers_zero_state(test_db):
-    """Test that when there are no credits and no problems, None! and All good! are shown."""
+    """The panel no longer repeats the headline cards; they appear once at the top of the page."""
     db_path, biz_id = test_db
 
     def mock_columns(spec, **kwargs):
@@ -105,11 +105,8 @@ def test_simple_mode_3_big_numbers_zero_state(test_db):
         )
         # Check rendered HTML calls
         rendered_texts = " ".join([call.args[0] for call in mock_md.call_args_list if call.args and isinstance(call.args[0], str)])
-        assert "Money you can get back" in rendered_texts
-        assert "Expiring soon" in rendered_texts
-        assert "Problems to fix" in rendered_texts
-        assert "None! 🎉" in rendered_texts
-        assert "All good! 🎉" in rendered_texts
+        assert "VAT details" in rendered_texts
+        assert "Problems to fix" not in rendered_texts
 
 
 def test_scanned_invoice_uncertain_flagging(test_db):

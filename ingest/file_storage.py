@@ -17,6 +17,11 @@ from ingest.storage_interface import (
 )
 
 
+def _reader_version() -> int:
+    from ingest.document_repair import READER_VERSION
+    return READER_VERSION
+
+
 def store_uploaded_file(
     file_bytes: bytes,
     filename: str,
@@ -42,7 +47,7 @@ def store_uploaded_file(
         norm_doc_type = "vat_return"
     elif norm_doc_type in ("registers", "purchase_register", "sales_register"):
         norm_doc_type = "register"
-    elif norm_doc_type not in ('invoice', 'register', 'vat_return', 'ledger', 'fta_guide', 'other'):
+    elif norm_doc_type not in ('invoice', 'register', 'vat_return', 'ledger', 'fta_guide', 'evidence', 'other'):
         norm_doc_type = "other"
 
     # Security validation (max 20MB, quota, magic bytes, archive rejection, encryption check)
@@ -93,8 +98,8 @@ def store_uploaded_file(
                 """
                 INSERT INTO uploaded_documents (
                     business_id, file_hash, original_filename, storage_path,
-                    document_type, file_size_bytes, mime_type
-                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                    document_type, file_size_bytes, mime_type, reader_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     biz_id,
@@ -104,6 +109,7 @@ def store_uploaded_file(
                     norm_doc_type,
                     len(file_bytes),
                     mime_type,
+                    _reader_version(),
                 ),
             )
             doc_id = cursor.lastrowid
@@ -298,6 +304,7 @@ def reset_workspace(
                     "vat_returns",
                     "ledger_entries",
                     "invoices",
+                    "parked_rows",
                     "uploaded_documents",
                     "business_profile",
                 ]

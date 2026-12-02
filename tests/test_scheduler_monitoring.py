@@ -124,11 +124,12 @@ def test_demo_time_acceleration():
     set_demo_clock_offset(0)
 
 
-def test_job1_daily_deadline_check_creates_tasks_and_alerts(temp_db: Path, seeded_biz: int):
+def test_job1_daily_deadline_check_creates_tasks_and_alerts(temp_db: Path, seeded_biz: int, monkeypatch):
     """Job 1: Daily deadline check detects DUE_SOON and URGENT credits and stages notifications."""
-    # Fast forward demo clock so 2021-Q1 (which had standard expiry 2026-03-31, transitional 2026-12-31)
-    # becomes DUE_SOON (<180 days)
-    advance_demo_clock(30)
+    # Evaluate on a fixed day so 2021-Q1 (transitional deadline 31 Dec 2026) is DUE_SOON (<180 days)
+    # whatever today's real date is.
+    import scheduler.monitor as _mon
+    monkeypatch.setattr(_mon, "get_current_date", lambda: date(2026, 11, 1))
     res = run_daily_deadline_check(business_id=seeded_biz, db_path=temp_db)
 
     assert "evaluated_date" in res

@@ -66,7 +66,9 @@ def verify_refund_claim(
         cursor.execute(
             """
             SELECT COUNT(*) as cnt FROM invoices 
-            WHERE business_id = ? AND eligibility_status IN ('NEEDS_REVIEW', 'DUPLICATE') AND direction = 'purchase';
+            WHERE business_id = ? AND direction = 'purchase'
+              AND (eligibility_status = 'NEEDS_REVIEW'
+                   OR (eligibility_status = 'DUPLICATE' AND COALESCE(eligibility_reason, '') NOT LIKE 'Also in %'));
             """,
             (biz_id,),
         )

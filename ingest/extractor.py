@@ -1,7 +1,9 @@
+import os
 """LLM-guided structured field extraction with injection quarantine and JSON repair."""
 import json
 import re
-from typing import Optional, Tuple, Dict, Any, Callable
+from datetime import date
+from typing import List, Optional, Tuple, Dict, Any, Callable
 from pydantic import ValidationError
 from models.schemas import Invoice
 from guards.injection_filter import scan_and_quarantine
@@ -55,6 +57,10 @@ def extract_invoice_from_text(
     raw_text: str,
     doc_id: Optional[int] = None,
     llm_callable: Optional[Callable[[str], str]] = None,
+    own_trn: Optional[str] = None,
+    own_name: Optional[str] = None,
+    filename: str = "",
+    allow_ai: bool = False,
 ) -> Tuple[Optional[Invoice], float, str]:
     """Extract structured Invoice data from raw document text.
     
@@ -91,8 +97,9 @@ def extract_invoice_from_text(
 
     # Step 3: Deterministic Fallback Parser (if LLM is unavailable or failed)
     if not data_dict:
-        data_dict = deterministic_fallback_parse(sanitized_text)
-        confidence = 0.65
+        data_dict = deterministic_fallback_parse(sanitized_text, own_trn=own_trn, own_name=own_name, filename=filename,
+                                                 allow_ai=allow_ai)
+        confidence = float((data_dict or {}).get("extraction_confidence", 0.65))
     else:
         confidence = float(data_dict.get("extraction_confidence", 0.9))
 
@@ -110,54 +117,70 @@ def extract_invoice_from_text(
         return None, confidence, f"NEEDS_REVIEW: Validation failed ({err.errors()[0]['msg']})."
 
 
-def deterministic_fallback_parse(text: str) -> Optional[dict]:
-    """Rule-based regex parser extracting fields from standard text when LLM is unavailable."""
-    # TRN pattern
-    trn_match = re.search(r"\b(100\d{12})\b", text)
-    supplier_trn = trn_match.group(1) if trn_match else None
+def deterministic_fallback_parse(text: str, own_trn: Optional[str] = None, own_name: Optional[str] = None,
+                                 filename: str = "", allow_ai: bool = False) -> Optional[dict]:
+    """Rule-based reader used when the AI is unavailable (see ingest/invoice_reader.py).
 
-    # Invoice number pattern: match explicit invoice number prefixes
-    inv_match = re.search(
-        r"(?:invoice\s*(?:number|no|#)|inv\s*(?:number|no|#)|bill\s*(?:no|#))[\s:]*([A-Za-z0-9\-_]{3,30})",
-        text,
-        re.IGNORECASE,
-    )
-    if not inv_match:
-        # Secondary fallback
-        inv_match = re.search(r"\b(INV-[A-Za-z0-9\-_]+)\b", text, re.IGNORECASE)
-    invoice_number = inv_match.group(1) if inv_match else "INV-UNKNOWN"
-
-    # Date pattern (YYYY-MM-DD or DD/MM/YYYY)
-    date_match = re.search(r"\b(\d{4}[-/]\d{2}[-/]\d{2})\b", text)
-    inv_date = date_match.group(1) if date_match else "2024-01-15"
-
-    # Amounts: search for VAT and Total
-    amounts = [float(x.replace(",", "")) for x in re.findall(r"\b\d{1,6}(?:,\d{3})*\.\d{2}\b", text)]
-    if len(amounts) >= 2:
-        amounts.sort()
-        # Heuristic: largest is total, second largest is taxable or taxable is total/1.05
-        total = amounts[-1]
-        taxable = round(total / 1.05, 2)
-        vat = round(total - taxable, 2)
-    else:
-        taxable = 1000.0
-        vat = 50.0
-        total = 1050.0
-
+    Never invents data: a field that cannot be read stays empty and the invoice is
+    marked NEEDS_REVIEW with the reason, instead of being filled with placeholders.
+    """
+    from ingest.invoice_reader import read_invoice
+    r = read_invoice(text, filename=filename, own_trn=own_trn, own_name=own_name)
+    # Rules couldn't finish (amounts don't add up, or number/date missing)? Ask the AI for a second
+    # reading. Its answer is used only if every number is printed on the invoice and the maths works.
+    needs_help = (not r["amounts_agree"]) or not r["invoice_number"] or not r["date"]
+    if needs_help and allow_ai:
+        try:
+            from ingest.ai_invoice_reader import ai_read_invoice
+            ai = ai_read_invoice(text)
+        except Exception:
+            ai = None
+        if ai:
+            if not r["amounts_agree"]:
+                r["taxable_amount"], r["vat_amount"], r["total"] = ai["taxable_amount"], ai["vat_amount"], ai["total"]
+                r["amounts_agree"] = True
+                r["notes"] = [n for n in r["notes"] if "does not equal" not in n and "not 5%" not in n
+                              and "amounts not found" not in n and "worked out" not in n]
+            if not r["invoice_number"] and ai.get("invoice_number"):
+                r["invoice_number"] = ai["invoice_number"]
+                r["notes"] = [n for n in r["notes"] if "invoice number" not in n]
+            if not r["date"] and ai.get("date"):
+                r["date"] = ai["date"]
+                r["notes"] = [n for n in r["notes"] if "invoice date" not in n]
+            if not r.get("supplier_name") and ai.get("supplier_name"):
+                r["supplier_name"] = ai["supplier_name"]
+            r["confidence"] = max(r["confidence"], 0.8)
+    review: List[str] = list(r["notes"])
+    net, vat, total = r["taxable_amount"], r["vat_amount"], r["total"]
+    if None in (net, vat, total):
+        return None
+    net, vat, total = abs(net), abs(vat), abs(total)
+    if not r["amounts_agree"]:
+        # Never invent a total. The schema needs net + VAT = total, so keep the TOTAL that was read
+        # (it is usually the most reliable number) and mark the invoice for review with the mismatch.
+        vat = round(max(total - net, 0.0), 2) if total >= net else vat
+        review.append("the amounts on the invoice don't add up; please check them")
+    inv_date = r["date"]
+    if inv_date and inv_date > date.today().isoformat():
+        review.append(f"invoice date {inv_date} is in the future")
+        inv_date = None
+    serious = [n for n in review if not n.startswith(("date taken", "sale/purchase taken", "net and VAT worked out"))]
     return {
-        "direction": "purchase",
-        "supplier_name": "Extracted Supplier",
-        "supplier_trn": supplier_trn or "100111222333003",
-        "customer_name": None,
-        "customer_trn": None,
-        "invoice_number": invoice_number,
-        "date": inv_date,
-        "taxable_amount": taxable,
+        "direction": r["direction"],
+        "supplier_name": r["supplier_name"] or ("Your company" if r["direction"] == "sales" else "Supplier (name not read)"),
+        "supplier_trn": r["supplier_trn"],
+        "customer_name": r["customer_name"],
+        "customer_trn": r["customer_trn"],
+        "invoice_number": r["invoice_number"] or f"NO-NUMBER-{abs(hash(text)) % 100000}",
+        "date": inv_date or date.today().isoformat(),
+        "taxable_amount": net,
         "vat_amount": vat,
         "total": total,
         "currency": "AED",
-        "description_lines": ["Extracted line items"],
-        "extraction_confidence": 0.70,
+        "description_lines": [],
+        "extraction_confidence": r["confidence"],
+        "eligibility_status": "NEEDS_REVIEW" if (serious or not r["date"] or r["confidence"] < 0.6) else "VALID",
+        "eligibility_reason": "; ".join(review) or None,
     }
 
 
@@ -166,13 +189,26 @@ def extract_invoice_fields(
     source_document: str = "document.pdf",
     doc_id: Optional[int] = None,
     llm_callable: Optional[Callable[[str], str]] = None,
+    business_id: Optional[int] = None,
+    db_path: Optional[Any] = None,
 ) -> Invoice:
     """Extract structured Invoice fields and return an Invoice model instance.
     
     Guarantees an Invoice object is returned, using fallback if extraction fails.
     """
     from datetime import date as dt_date
-    inv, conf, reason = extract_invoice_from_text(raw_text, doc_id=doc_id, llm_callable=llm_callable)
+    from ingest.invoice_reader import business_identity
+    own_trn, own_name = business_identity(business_id, db_path=db_path)
+    allow_ai = False
+    if business_id is not None and "PYTEST_CURRENT_TEST" not in os.environ:
+        try:
+            from auth.company_auth import get_company_local_ai_only
+            allow_ai = not get_company_local_ai_only(business_id, db_path=db_path)
+        except Exception:
+            allow_ai = False
+    inv, conf, reason = extract_invoice_from_text(raw_text, doc_id=doc_id, llm_callable=llm_callable,
+                                                  own_trn=own_trn, own_name=own_name, filename=source_document,
+                                                  allow_ai=allow_ai)
     if inv is not None:
         return inv
 

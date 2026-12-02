@@ -114,10 +114,11 @@ def test_full_demo_scenarios(tmp_path):
         )
         assert view == "all_periods"
         rendered = " ".join([call.args[0] for call in mock_md.call_args_list if call.args and isinstance(call.args[0], str)])
-        assert "Money you can get back" in rendered
-        assert "AED 15,000.00" in rendered
-        assert "Expiring soon" in rendered
-        assert "Problems to fix" in rendered
+        # Headline numbers now live in the page-top cards (app.py); the panel
+        # still renders its heading and views.
+        assert "VAT details" in rendered
+        from tools.read_tools import get_refund_status as _grs
+        assert abs(float(_grs(business_id=biz_a_id, db_path=db_path)["total_available_credits_aed"]) - 15000.0) < 0.01
 
     # -------------------------------------------------------------------------
     # Scenario 5: Scanned invoice OCR demo: blurry scan flagged, owner confirms
@@ -160,7 +161,9 @@ def test_full_demo_scenarios(tmp_path):
 
     rebuild_credit_ledger(business_id=biz_a_id, db_path=db_path, current_date=date(2026, 1, 15))
     ref_after_ocr = get_refund_status(business_id=biz_a_id, db_path=db_path)
-    assert ref_after_ocr["total_available_credits_aed"] == 15100.0  # Output tax was 10000, inputs now 25100 -> excess 15100.0 AED
+    # Invoices now prove AED 25,100 of input VAT, but the filed return declared AED 25,000:
+    # a refund can only cover what was declared (the extra AED 100 needs a voluntary disclosure).
+    assert ref_after_ocr["total_available_credits_aed"] == 15000.0
 
     # -------------------------------------------------------------------------
     # Scenario 6: Chat: "How much can I get back?" -> answers with exact number
@@ -181,7 +184,7 @@ def test_full_demo_scenarios(tmp_path):
     # Stage refund action
     aid_res = stage_action(
         action_type="SUBMIT_REFUND_APPLICATION",
-        payload={"period_codes": ["2021-Q1"], "claimed_amount": 15100.0},
+        payload={"period_codes": ["2021-Q1"], "claimed_amount": 15000.0},
         reason="Official Form 201 VAT Refund Submission",
         business_id=biz_a_id,
         db_path=db_path,
@@ -203,8 +206,8 @@ def test_full_demo_scenarios(tmp_path):
     assert success is True, f"Approval execution failed: {msg}"
 
     # Generate Excel and PDF dossiers
-    excel_bytes = generate_refund_excel_package(business_id=biz_a_id, period_codes=["2021-Q1"], claimed_amount=15100.0, db_path=db_path)
-    pdf_bytes = generate_refund_pdf_package(business_id=biz_a_id, period_codes=["2021-Q1"], claimed_amount=15100.0, db_path=db_path)
+    excel_bytes = generate_refund_excel_package(business_id=biz_a_id, period_codes=["2021-Q1"], claimed_amount=15000.0, db_path=db_path)
+    pdf_bytes = generate_refund_pdf_package(business_id=biz_a_id, period_codes=["2021-Q1"], claimed_amount=15000.0, db_path=db_path)
     assert len(excel_bytes) > 500
     assert len(pdf_bytes) > 500
     assert pdf_bytes.startswith(b"%PDF")
@@ -250,7 +253,14 @@ def test_full_demo_scenarios(tmp_path):
     assert reloaded_biz_id == biz_a_id
 
     ref_a_reloaded = get_refund_status(business_id=reloaded_biz_id, db_path=db_path)
-    assert ref_a_reloaded["total_available_credits_aed"] == 15100.0
+    # Company A already approved its refund: the AED 15,000 is recorded as CLAIMED, so
+    # nothing is left to claim (it must never be counted twice).
+    assert ref_a_reloaded["total_available_credits_aed"] == 0.0
+    _conn = get_db_connection(db_path=db_path, readonly=True)
+    _claimed = _conn.execute("SELECT COALESCE(SUM(net_excess_aed), 0) AS s FROM credit_ledger WHERE business_id = ? "
+                             "AND status = 'CLAIMED';", (reloaded_biz_id,)).fetchone()["s"]
+    _conn.close()
+    assert float(_claimed) == 15000.0
     invoices_a = get_invoices(business_id=reloaded_biz_id, db_path=db_path)
     assert len(invoices_a) >= 2
 

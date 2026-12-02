@@ -176,16 +176,7 @@ def generate_refund_pdf_package(
         story.append(Paragraph("<b>Schedule of Verified Supporting Tax Invoices</b>", styles["Heading3"]))
         story.append(Spacer(1, 6))
 
-        cursor.execute(
-            """
-            SELECT invoice_number, date, supplier_name, taxable_amount, vat_amount
-            FROM invoices
-            WHERE business_id = ? AND direction = 'purchase' AND eligibility_status = 'VALID'
-            ORDER BY date ASC LIMIT 15;
-            """,
-            (business_id,),
-        )
-        invoices = cursor.fetchall()
+        invoices = _claim_details(business_id, period_codes, db_path=db_path)["invoices"]
 
         inv_data = [["Invoice #", "Date", "Supplier", "Taxable (AED)", "VAT (AED)"]]
         for inv in invoices:
@@ -236,3 +227,192 @@ def generate_refund_pdf_package(
         return buffer.getvalue()
     finally:
         conn.close()
+
+
+def _claim_details(business_id: int, period_codes: List[str], db_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Profile, per-period figures and the supporting invoices for exactly the claimed periods."""
+    conn = get_db_connection(db_path=db_path, readonly=True)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM business_profile WHERE business_id = ? LIMIT 1;", (business_id,))
+        prof = cur.fetchone()
+        periods = []
+        invoices = []
+        for code in period_codes:
+            cur.execute(
+                "SELECT period, period_start, period_end, output_tax, input_tax FROM vat_returns "
+                "WHERE business_id = ? AND period = ?;",
+                (business_id, code),
+            )
+            ret = cur.fetchone()
+            cur.execute(
+                "SELECT verified_input_tax_aed, net_excess_aed, expiry_date, days_remaining, status "
+                "FROM credit_ledger WHERE business_id = ? AND period_code = ?;",
+                (business_id, code),
+            )
+            led = cur.fetchone()
+            periods.append({
+                "period": code,
+                "start": ret["period_start"] if ret else "",
+                "end": ret["period_end"] if ret else "",
+                "output": float(ret["output_tax"]) if ret else 0.0,
+                "input_declared": float(ret["input_tax"]) if ret else 0.0,
+                "input_verified": float(led["verified_input_tax_aed"]) if led else 0.0,
+                "credit": float(led["net_excess_aed"]) if led else 0.0,
+                "expiry": str(led["expiry_date"]) if led else "",
+                "days": int(led["days_remaining"]) if led and led["days_remaining"] is not None else None,
+            })
+            if ret:
+                cur.execute(
+                    "SELECT invoice_number, date, supplier_name, supplier_trn, taxable_amount, vat_amount FROM invoices "
+                    "WHERE business_id = ? AND direction = 'purchase' AND eligibility_status = 'VALID' "
+                    "AND date >= ? AND date <= ? ORDER BY date ASC;",
+                    (business_id, ret["period_start"], ret["period_end"]),
+                )
+                for inv in cur.fetchall():
+                    d = dict(inv)
+                    d["period"] = code
+                    invoices.append(d)
+        return {"profile": dict(prof) if prof else {}, "periods": periods, "invoices": invoices}
+    finally:
+        conn.close()
+
+
+def generate_refund_docx_package(
+    business_id: int,
+    period_codes: List[str],
+    claimed_amount: float,
+    db_path: Optional[Path] = None,
+) -> bytes:
+    """Generate an editable Word (.docx) VAT refund application dossier."""
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt, RGBColor, Cm
+
+    data = _claim_details(business_id, period_codes, db_path=db_path)
+    prof = data["profile"]
+    legal_name = prof.get("legal_name") or "Taxable Person"
+    trn = prof.get("trn") or "100XXXXXXXXXXXX"
+    signatory = prof.get("signatory_name") or "Authorised Signatory"
+    iban = prof.get("masked_iban") or "AE**************"
+    navy = RGBColor(0x1F, 0x49, 0x7D)
+
+    doc = Document()
+    for s in doc.sections:
+        s.left_margin = s.right_margin = Cm(2)
+        s.top_margin = s.bottom_margin = Cm(1.8)
+    base = doc.styles["Normal"]
+    base.font.name = "Calibri"
+    base.font.size = Pt(11)
+    for lvl, size in (("Heading 1", 16), ("Heading 2", 13)):
+        st_ = doc.styles[lvl]
+        st_.font.name = "Calibri"
+        st_.font.size = Pt(size)
+        st_.font.color.rgb = navy
+
+    def shade(cell, hex_fill: str) -> None:
+        tcPr = cell._tc.get_or_add_tcPr()
+        shd = OxmlElement("w:shd")
+        shd.set(qn("w:val"), "clear")
+        shd.set(qn("w:color"), "auto")
+        shd.set(qn("w:fill"), hex_fill)
+        tcPr.append(shd)
+
+    def table(rows: List[List[str]], header: bool = True, widths: Optional[List[float]] = None):
+        t = doc.add_table(rows=len(rows), cols=len(rows[0]))
+        t.style = "Table Grid"
+        for r, row in enumerate(rows):
+            for c, val in enumerate(row):
+                cell = t.cell(r, c)
+                cell.text = str(val)
+                for p in cell.paragraphs:
+                    for run in p.runs:
+                        run.font.size = Pt(9.5)
+                        if header and r == 0:
+                            run.font.bold = True
+                            run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+                if header and r == 0:
+                    shade(cell, "1F497D")
+                if widths:
+                    cell.width = Cm(widths[c])
+        return t
+
+    doc.add_heading("VAT Refund Application Dossier", level=1)
+    p = doc.add_paragraph()
+    p.add_run("Prepared for submission on the FTA EmaraTax portal. ").italic = True
+    p.add_run(f"Dossier ref: REF-{business_id}-{'-'.join(period_codes)} · Date: {date.today().isoformat()}")
+
+    doc.add_heading("1. Taxable person", level=2)
+    table([
+        ["Legal name", legal_name],
+        ["Tax Registration Number (TRN)", trn],
+        ["Authorised signatory", signatory],
+        ["Refund bank account (IBAN)", iban],
+    ], header=False, widths=[6, 11])
+
+    doc.add_heading("2. Refund claimed", level=2)
+    para = doc.add_paragraph()
+    run = para.add_run(f"Total refund requested: AED {claimed_amount:,.2f}")
+    run.bold = True
+    run.font.size = Pt(13)
+    rows = [["Tax period", "Dates", "Output VAT", "Input VAT (return)", "Input VAT (verified)", "Excess credit", "Claim deadline"]]
+    for pr in data["periods"]:
+        dl = pr["expiry"] + (f" ({pr['days']} days left)" if pr["days"] is not None else "")
+        rows.append([
+            pr["period"], f"{pr['start']} to {pr['end']}", f"{pr['output']:,.2f}", f"{pr['input_declared']:,.2f}",
+            f"{pr['input_verified']:,.2f}", f"{pr['credit']:,.2f}", dl,
+        ])
+    rows.append(["Total", "", "", "", "", f"{sum(pr['credit'] for pr in data['periods']):,.2f}", ""])
+    table(rows)
+    doc.add_paragraph(
+        "Excess credit = input VAT verified against valid tax invoices minus output VAT, for each tax period. "
+        "All amounts in AED."
+    ).runs[0].font.size = Pt(9)
+
+    doc.add_heading("3. Supporting tax invoices", level=2)
+    if data["invoices"]:
+        inv_rows = [["Period", "Invoice no.", "Date", "Supplier", "Supplier TRN", "Taxable (AED)", "VAT (AED)"]]
+        for inv in data["invoices"]:
+            inv_rows.append([
+                inv["period"], inv["invoice_number"], str(inv["date"])[:10], str(inv["supplier_name"] or "")[:30],
+                inv["supplier_trn"] or "", f"{float(inv['taxable_amount']):,.2f}", f"{float(inv['vat_amount']):,.2f}",
+            ])
+        table(inv_rows)
+        doc.add_paragraph(f"{len(data['invoices'])} invoice(s). Originals are held by the taxable person and available for FTA review.").runs[0].font.size = Pt(9)
+    else:
+        doc.add_paragraph("No individual invoices on file for these periods; the claim relies on the filed VAT returns.")
+
+    doc.add_heading("4. EmaraTax submission checklist", level=2)
+    for item in (
+        "Log in to EmaraTax and open VAT > VAT Refund (Form VAT311).",
+        "Enter the refund amount shown in section 2 and the tax periods it covers.",
+        "Attach this dossier and the supporting invoices listed in section 3.",
+        "Confirm the bank account details (IBAN) for the refund payment.",
+        "Submit, then record the EmaraTax reference number in Raseed so the claim is tracked.",
+    ):
+        doc.add_paragraph(item, style="List Number")
+
+    doc.add_heading("5. Declaration", level=2)
+    doc.add_paragraph(
+        "I declare that the input tax claimed in this application relates to taxable supplies made by the business, "
+        "is supported by valid tax invoices held in original form, and has not been claimed before, in line with "
+        "Federal Decree-Law No. 8 of 2017 on Value Added Tax and its Executive Regulation."
+    )
+    sig = doc.add_table(rows=2, cols=2)
+    sig.cell(0, 0).text = f"Authorised signatory: {signatory}"
+    sig.cell(0, 1).text = "Signature: ______________________"
+    sig.cell(1, 0).text = f"Date: {date.today().isoformat()}"
+    sig.cell(1, 1).text = "EmaraTax reference: ______________"
+
+    foot = doc.sections[0].footer.paragraphs[0]
+    foot.text = "Prepared with Raseed. All amounts calculated by rule-based code; please review before submission."
+    foot.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    for r in foot.runs:
+        r.font.size = Pt(8)
+        r.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()

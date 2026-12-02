@@ -130,6 +130,19 @@ class LocalStorageBackend(BaseStorageBackend):
         abs_path = self._get_abs_path(storage_path)
         return f"file:///{abs_path.as_posix()}"
 
+    def delete_file(self, storage_path: str) -> bool:
+        """Delete one stored file (and its cached extracted text)."""
+        removed = False
+        try:
+            abs_path = self._get_abs_path(storage_path)
+            for candidate in (abs_path, abs_path.with_suffix(abs_path.suffix + ".ocr.txt")):
+                if candidate.exists():
+                    candidate.unlink()
+                    removed = True
+        except Exception:
+            pass
+        return removed
+
     def delete_business_files(self, business_id: int) -> int:
         biz_dir = self.root_dir / str(business_id)
         count = 0
@@ -242,6 +255,18 @@ class R2StorageBackend(BaseStorageBackend):
         except Exception:
             return LocalStorageBackend().generate_presigned_url(storage_path, expires_in_seconds=expires_in_seconds)
 
+    def delete_file(self, storage_path: str) -> bool:
+        """Delete one object (and its cached extracted text) from the R2 bucket."""
+        removed = False
+        for key in (storage_path, f"{storage_path}.ocr.txt"):
+            try:
+                self.s3.delete_object(Bucket=self.bucket, Key=key)
+                removed = True
+            except Exception:
+                pass
+        LocalStorageBackend().delete_file(storage_path)
+        return removed
+
     def delete_business_files(self, business_id: int) -> int:
         prefix = f"{business_id}/"
         count = 0
@@ -290,3 +315,24 @@ def set_global_storage_backend(backend: Optional[BaseStorageBackend]) -> None:
     """Override storage backend (e.g. for testing with moto)."""
     global _GLOBAL_STORAGE_BACKEND
     _GLOBAL_STORAGE_BACKEND = backend
+
+
+
+def storage_health() -> dict:
+    """Where data really lives, in plain words, and whether it survives a server restart.
+
+    On Render the server disk is wiped on every restart / sleep, so local files and a
+    SQLite database are temporary there. Neon Postgres + Cloudflare R2 are permanent.
+    """
+    on_render = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
+    db_url = os.environ.get("DATABASE_URL", "")
+    chosen = os.environ.get("STORAGE_BACKEND") or getattr(settings, "storage_backend", "local")
+    db_ok = db_url.startswith(("postgres://", "postgresql://"))
+    files_ok = chosen == "r2" and all(os.environ.get(k) for k in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"))
+    return {
+        "on_server": on_render,
+        "db_ok": db_ok or not on_render,
+        "files_ok": files_ok or not on_render,
+        "db_label": "Neon Postgres" if db_ok else ("SQLite on the server (temporary)" if on_render else "SQLite on this computer"),
+        "files_label": "Cloudflare R2" if files_ok else ("server disk (temporary)" if on_render else "this computer's disk"),
+    }

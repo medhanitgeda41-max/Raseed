@@ -140,7 +140,7 @@ def test_what_is_about_to_expire_calls_show_panel_and_uses_ledger_numbers(temp_d
             )
         else:
             # Second turn: receives tool response with 6,300 AED and 41 days, explains to user
-            tool_msg = next((m for m in messages if m.get("role") == "function"), None)
+            tool_msg = next((m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == "c1"), None)
             assert tool_msg is not None
             assert "6,300" in tool_msg["content"]
             assert "41" in tool_msg["content"]
