@@ -261,6 +261,12 @@ def ask(
                 })
 
     providers = _build_provider_chain(local_ai_only=local_ai_only)
+    # Public/cloud deployment must never masquerade as an AI answer when no cloud LLM is configured.
+    if settings.llm_mode == "demo" and not local_ai_only and not (settings.groq_api_key or settings.gemini_api_key):
+        return LLMResponse(
+            content="Live AI is not configured yet. Add GROQ_API_KEY or GEMINI_API_KEY in the Render environment, then redeploy. Your deterministic VAT checks remain available, but I will not present them as an AI-generated answer.",
+            tool_calls=[], provider="cloud_not_configured", is_offline_fallback=True,
+        )
     cloud_only = _cloud_only(providers)
     # In cloud-only mode keep trying (Groq -> Gemini -> Groq 20b) for a few rounds
     # instead of dropping to the rule-based engine; rate limits usually clear in seconds.

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
@@ -99,6 +99,13 @@ class DecisionBody(BaseModel):
 @app.get("/api/health")
 def health():
     return {"status": "ok", "service": "raseed-api"}
+
+
+@app.get("/api/ai/status")
+def ai_status():
+    from config.settings import settings
+    configured = bool(settings.groq_api_key or settings.gemini_api_key)
+    return {"configured": configured, "mode": settings.llm_mode, "provider": "cloud LLM" if configured else "not configured"}
 
 
 @app.get("/api/auth/me")
@@ -307,6 +314,41 @@ async def upload_documents(request: Request, files: list[UploadFile] = File(...)
     return {"results": results}
 
 
+@app.delete("/api/documents/{document_id}")
+def delete_document(document_id: int, request: Request):
+    """Delete a document and all rows derived from it, scoped to the signed-in business."""
+    user = _session(request)
+    bid = int(user["business_id"])
+    from database.connection import get_db_connection
+    from ingest.storage_interface import get_storage_backend
+    conn = get_db_connection()
+    try:
+        row = conn.execute(
+            "SELECT storage_path, original_filename FROM uploaded_documents WHERE id = ? AND business_id = ?",
+            (document_id, bid),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        storage_path = row["storage_path"]
+        with conn:
+            # Remove derived records first so no orphaned accounting data remains.
+            for table in ("invoices", "ledger_entries", "vat_returns", "parked_rows"):
+                conn.execute(f"DELETE FROM {table} WHERE document_id = ? AND business_id = ?", (document_id, bid))
+            conn.execute("DELETE FROM uploaded_documents WHERE id = ? AND business_id = ?", (document_id, bid))
+            conn.execute(
+                "INSERT INTO audit_events (business_id, actor, event_type, details_json) VALUES (?, 'USER', 'DOCUMENT_DELETED', ?)",
+                (bid, json.dumps({"document_id": document_id, "filename": row["original_filename"]})),
+            )
+        try:
+            get_storage_backend().delete_file(storage_path)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Stored file cleanup failed for document %s", document_id)
+        return {"deleted": True, "document_id": document_id}
+    finally:
+        conn.close()
+
+
 @app.post("/api/actions/{action_id}/approve")
 def approve_action(action_id: int, body: DecisionBody, request: Request):
     user = _session(request)
@@ -347,6 +389,46 @@ def vat311_package(request: Request, periods: str):
     content = generate_vat311_support_package(int(user["business_id"]), codes, amount)
     return StreamingResponse(iter([content]), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                              headers={"Content-Disposition": 'attachment; filename="Raseed_VAT311_Support_Package.xlsx"'})
+
+
+@app.get("/api/packages/vat311/summary.pdf")
+def vat311_summary_pdf(request: Request, periods: str):
+    """Create a printable preparation summary; the actual VAT311 is completed in EmaraTax."""
+    user = _session(request)
+    codes = [p.strip() for p in periods.split(",") if p.strip()]
+    if not codes:
+        raise HTTPException(status_code=400, detail="Choose at least one tax period.")
+    bid = int(user["business_id"])
+    ledger = get_credit_ledger(business_id=bid)
+    rows = [r for r in ledger if r.get("period_code") in codes and r.get("status") not in ("EXPIRED", "CLAIMED")]
+    amount = sum(float(r.get("net_excess_aed") or 0) for r in rows)
+    from io import BytesIO
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+        from reportlab.lib import colors
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.lib.units import mm
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="PDF generation dependency is unavailable.") from exc
+    buf = BytesIO(); doc = SimpleDocTemplate(buf, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm, topMargin=18*mm, bottomMargin=18*mm)
+    styles = getSampleStyleSheet(); story = [Paragraph("Raseed — VAT311 Refund Preparation Summary", styles["Title"]), Spacer(1, 8)]
+    story.append(Paragraph("PREPARATION DOCUMENT — NOT AN OFFICIAL FTA FORM", styles["Heading2"]))
+    story.append(Paragraph("Use this summary to complete the VAT311 refund request in EmaraTax. Raseed does not submit the application or access your EmaraTax account.", styles["BodyText"]))
+    story.append(Spacer(1, 12))
+    profile = get_business_profile(business_id=bid) or {}
+    story.append(Paragraph(f"Business: {profile.get('legal_name') or profile.get('company_name') or user.get('company_name') or 'Not recorded'}", styles["BodyText"]))
+    story.append(Paragraph(f"TRN: {profile.get('trn') or 'Confirm in EmaraTax'}", styles["BodyText"]))
+    story.append(Paragraph(f"Selected tax periods: {', '.join(codes)}", styles["BodyText"]))
+    story.append(Paragraph(f"Indicative credit total: AED {amount:,.2f}", styles["Heading2"]))
+    data = [["Tax period", "Credit (AED)", "Ledger status", "Expiry date"]]
+    data += [[str(r.get("period_code", "")), f"{float(r.get('net_excess_aed') or 0):,.2f}", str(r.get("status", "")), str(r.get("expiry_date", ""))] for r in rows]
+    tbl = Table(data, repeatRows=1, colWidths=[35*mm, 35*mm, 35*mm, 45*mm]); tbl.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor('#173b3b')), ("TEXTCOLOR",(0,0),(-1,0),colors.white), ("GRID",(0,0),(-1,-1),0.4,colors.grey), ("PADDING",(0,0),(-1,-1),7)])); story += [Spacer(1,10), tbl, Spacer(1,14)]
+    story.append(Paragraph("Before submission", styles["Heading2"]))
+    for item in ["Confirm that the relevant VAT201 returns have been submitted and show a refundable balance.", "Reconcile the requested amount to your FTA account and accounting records.", "Prepare the output and input tax report, tax invoices and supporting documents required by the FTA.", "Confirm bank account and IBAN details in your EmaraTax profile.", "Log in to EmaraTax → VAT → VAT311, complete the online refund request, attach evidence and submit."]:
+        story.append(Paragraph("• " + item, styles["BodyText"]))
+    story.append(Spacer(1,10)); story.append(Paragraph("This document is a working summary only. It is not a filed claim, official FTA form, tax opinion or confirmation of eligibility. Amounts require taxpayer review.", styles["Italic"]))
+    doc.build(story); return Response(buf.getvalue(), media_type="application/pdf", headers={"Content-Disposition":"attachment; filename=Raseed_VAT311_Preparation_Summary.pdf"})
 
 
 # Serve the compiled React site from the same origin when the frontend has been built.

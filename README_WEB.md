@@ -44,3 +44,11 @@ Deploy as a **Web Service** using the repository's `render.yaml`. The build inst
 ## Demo workspace
 
 The login page includes a **Try the demo workspace** button. It calls `POST /api/auth/demo`, which creates or authenticates the shared demo company, seeds the bundled `demo_data/` examples on first use, and establishes a normal session. The demo workspace is shared: do not upload confidential or real business documents.
+
+## UX and AI deployment notes (December 2026)
+
+- Frontend navigation uses hash-based routes (`/#overview`, `/#documents`, etc.) so browser Back/Forward works without requiring server-side SPA rewrite rules on Render.
+- Documents can be searched by filename/type and deleted. Deletion removes the uploaded object and document-derived invoice, ledger, VAT-return and parked rows for the current business, with an audit event.
+- In `LLM_MODE=demo`, configure `GROQ_API_KEY` or `GEMINI_API_KEY` in Render. If neither key is present or the cloud provider is unavailable, the chat reports that live AI is unavailable rather than silently presenting deterministic responses as AI.
+- `GET /api/ai/status` reports whether a cloud LLM key is configured.
+- VAT311 is an online EmaraTax workflow. Raseed can generate a VAT311 preparation summary PDF and supporting schedules, but it does not generate an official FTA-issued form or submit to EmaraTax. The taxpayer must review and complete the official online application.
