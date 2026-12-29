@@ -8,6 +8,7 @@ uploads and deletions are kept. A "Reset demo data" button restores the sample f
 from __future__ import annotations
 
 from pathlib import Path
+import os
 from typing import Any, Dict, Optional, Tuple
 
 DEMO_EMAIL = "demo@raseed-demo.ae"
@@ -36,7 +37,8 @@ def _login_or_create(db_path: Optional[Path] = None) -> Tuple[bool, str, Optiona
     for trn in DEMO_TRNS:
         ok, msg, _ = register_company_account(
             company_name=DEMO_COMPANY, trn=trn, owner_name=DEMO_OWNER, email=DEMO_EMAIL,
-            password=DEMO_PASSWORD, signup_code=None, require_email_verification=False, db_path=db_path,
+            password=DEMO_PASSWORD, signup_code=os.getenv("SIGNUP_CODE"),
+            require_email_verification=False, db_path=db_path,
         )
         if ok:
             break
