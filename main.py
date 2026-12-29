@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import json
 import os
+import io
+import re
+import zipfile
+from datetime import date
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -413,7 +417,7 @@ def vat311_summary_pdf(request: Request, periods: str):
         raise HTTPException(status_code=503, detail="PDF generation dependency is unavailable.") from exc
     buf = BytesIO(); doc = SimpleDocTemplate(buf, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm, topMargin=18*mm, bottomMargin=18*mm)
     styles = getSampleStyleSheet(); story = [Paragraph("Raseed — VAT311 Refund Preparation Summary", styles["Title"]), Spacer(1, 8)]
-    story.append(Paragraph("PREPARATION DOCUMENT — NOT AN OFFICIAL FTA FORM", styles["Heading2"]))
+    story.append(Paragraph("VAT311 REFUND APPLICATION DETAILS", styles["Heading2"]))
     story.append(Paragraph("Use this summary to complete the VAT311 refund request in EmaraTax. Raseed does not submit the application or access your EmaraTax account.", styles["BodyText"]))
     story.append(Spacer(1, 12))
     profile = get_business_profile(business_id=bid) or {}
@@ -429,6 +433,78 @@ def vat311_summary_pdf(request: Request, periods: str):
         story.append(Paragraph("• " + item, styles["BodyText"]))
     story.append(Spacer(1,10)); story.append(Paragraph("This document is a working summary only. It is not a filed claim, official FTA form, tax opinion or confirmation of eligibility. Amounts require taxpayer review.", styles["Italic"]))
     doc.build(story); return Response(buf.getvalue(), media_type="application/pdf", headers={"Content-Disposition":"attachment; filename=Raseed_VAT311_Preparation_Summary.pdf"})
+
+
+@app.get("/api/packages/vat311/download.zip")
+def vat311_download_zip(request: Request, periods: str):
+    """Build one review ZIP with VAT311 workpapers and available original evidence."""
+    user = _session(request)
+    codes = list(dict.fromkeys(p.strip() for p in periods.split(",") if p.strip()))
+    if not codes:
+        raise HTTPException(status_code=400, detail="Choose at least one tax period.")
+    bid = int(user["business_id"])
+    ledger = get_credit_ledger(business_id=bid)
+    selected = [r for r in ledger if r.get("period_code") in codes and r.get("status") not in ("EXPIRED", "CLAIMED")]
+    if not selected:
+        raise HTTPException(status_code=400, detail="The selected periods have no available credit balance.")
+    amount = sum(float(r.get("net_excess_aed") or 0) for r in selected)
+    xlsx = generate_vat311_support_package(bid, codes, amount)
+
+    # Create a printable application-details sheet. The official VAT311 request is
+    # completed by the taxpayer in EmaraTax; this document contains the prepared data.
+    from io import BytesIO
+    from reportlab.lib.pagesizes import A4
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import mm
+    profile = get_business_profile(business_id=bid) or {}
+    pdf_buf = BytesIO()
+    doc = SimpleDocTemplate(pdf_buf, pagesize=A4, rightMargin=16*mm, leftMargin=16*mm, topMargin=16*mm, bottomMargin=16*mm)
+    styles = getSampleStyleSheet()
+    story = [Paragraph("VAT311 Refund Application Details", styles["Title"]), Spacer(1, 8),
+             Paragraph("Prepared from the records currently available in this Raseed workspace. Review every field and supporting document before using these details in EmaraTax.", styles["BodyText"]), Spacer(1, 12)]
+    fields = [["Application detail", "Prepared value"], ["Taxable person", str(profile.get("legal_name") or user.get("company_name") or "Not recorded")],
+              ["Tax Registration Number", str(profile.get("trn") or "Not recorded")], ["Tax periods", ", ".join(codes)],
+              ["Proposed refund amount", f"AED {amount:,.2f}"], ["Preparation date", date.today().isoformat()],
+              ["Bank account / IBAN", str(profile.get("masked_iban") or "Confirm and enter in EmaraTax")]]
+    table = Table(fields, colWidths=[52*mm, 112*mm], repeatRows=1)
+    table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#174A5B")), ("TEXTCOLOR",(0,0),(-1,0),colors.white), ("GRID",(0,0),(-1,-1),0.4,colors.grey), ("VALIGN",(0,0),(-1,-1),"TOP"), ("PADDING",(0,0),(-1,-1),7)]))
+    story += [table, Spacer(1, 14), Paragraph("Review checklist", styles["Heading2"])]
+    for item in ["Confirm the selected VAT201 returns were filed and the credit appears in your FTA account.", "Reconcile the proposed amount against the FTA account and accounting records.", "Check the attached input/output VAT schedules and each supporting tax invoice.", "Add any case-specific evidence requested by the FTA.", "Complete and submit the official VAT311 request through EmaraTax after review."]:
+        story.append(Paragraph("• " + item, styles["BodyText"]))
+    story += [Spacer(1, 10), Paragraph("This is a prepared application-details document and supporting workpaper, not an EmaraTax submission receipt. Values marked as not recorded require taxpayer completion.", styles["Italic"])]
+    doc.build(story)
+
+    # Attach all stored business documents as evidence. The storage backend supports
+    # local and Cloudflare R2, and tenant ownership is checked by read_stored_document.
+    from database.connection import get_db_connection
+    from ingest.file_storage import read_stored_document
+    conn = get_db_connection(readonly=True)
+    try:
+        docs = [dict(r) for r in conn.execute("SELECT id, original_filename, storage_path, document_type FROM uploaded_documents WHERE business_id = ? ORDER BY id", (bid,)).fetchall()]
+    finally:
+        conn.close()
+    package = io.BytesIO()
+    included, missing = [], []
+    with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("01_VAT311_Application/VAT311_Application_Details.pdf", pdf_buf.getvalue())
+        zf.writestr("02_Schedules/VAT311_Supporting_Schedules.xlsx", xlsx)
+        for item in docs:
+            try:
+                raw = read_stored_document(item["storage_path"], business_id=bid, actor="PACKAGE_EXPORT")
+                safe = re.sub(r"[^A-Za-z0-9._-]+", "_", item["original_filename"] or f"document_{item['id']}")
+                folder = (item.get("document_type") or "other").replace("/", "_")
+                zf.writestr(f"03_Original_Evidence/{folder}/{item['id']}_{safe}", raw)
+                included.append({"file": safe, "type": folder, "document_id": item["id"]})
+            except Exception as exc:
+                missing.append({"document_id": item["id"], "filename": item.get("original_filename"), "reason": str(exc)[:180]})
+        manifest = ["Raseed VAT311 refund package", f"Business ID: {bid}", f"Periods: {', '.join(codes)}", f"Proposed amount: AED {amount:,.2f}", "", "Included original evidence:"]
+        manifest += [f"- {x['file']} ({x['type']})" for x in included] or ["- No original evidence files were available."]
+        manifest += ["", "Evidence files not copied:"] + ([f"- {x['filename']}: {x['reason']}" for x in missing] or ["- None"])
+        manifest += ["", "Review all figures and evidence. The official VAT311 application is completed and submitted by the taxpayer in EmaraTax."]
+        zf.writestr("00_READ_ME/Package_Index.txt", "\n".join(manifest))
+    return Response(package.getvalue(), media_type="application/zip", headers={"Content-Disposition": 'attachment; filename="Raseed_VAT311_Refund_Package.zip"'})
 
 
 # Serve the compiled React site from the same origin when the frontend has been built.
