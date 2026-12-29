@@ -107,6 +107,25 @@ def me(request: Request):
     return {"authenticated": bool(user), "user": user}
 
 
+@app.post("/api/auth/demo")
+def demo_login(request: Request):
+    """Open the shared, pre-populated demo workspace for visitors and judges."""
+    try:
+        from onboarding.demo_account import ensure_demo_account
+        ok, message, session_data = ensure_demo_account()
+    except Exception as exc:
+        # Keep internal details out of the public response; details remain in Render logs.
+        import logging
+        logging.getLogger(__name__).exception("Could not initialise the Raseed demo account")
+        raise HTTPException(status_code=503, detail="The demo workspace is temporarily unavailable. Please try again shortly.") from exc
+
+    if not ok or not session_data:
+        raise HTTPException(status_code=503, detail=message or "The demo workspace could not be opened.")
+    request.session.clear()
+    request.session["user"] = session_data
+    return {"message": "Demo workspace ready.", "user": session_data, "demo": True}
+
+
 @app.post("/api/auth/login")
 def login(body: LoginBody, request: Request):
     ok, message, session_data = authenticate_user(body.email, body.password)
