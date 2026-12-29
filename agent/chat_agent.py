@@ -1045,8 +1045,9 @@ def execute_chat_turn(
 
     final_content = response.content
     if getattr(response, "is_offline_fallback", False) or str(final_content or "").startswith("[AI unavailable"):
-        # The AI is busy or unreachable: answer from Raseed's own code-checked numbers instead.
-        final_content = offline_answer(business_id, sanitized_text, db_path=db_path)
+        # In cloud/demo mode, disclose AI outages instead of silently presenting a deterministic response as AI.
+        if getattr(response, "provider", "") not in ("cloud_not_configured", "cloud_unavailable"):
+            final_content = offline_answer(business_id, sanitized_text, db_path=db_path)
     if not final_content and tools_executed:
         final_content = "I have updated your VAT Credit Panel with the requested details."
 
