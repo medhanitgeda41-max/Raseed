@@ -45,7 +45,7 @@ def generate_refund_excel_package(
         header_fill = PatternFill(start_color="1F497D", end_color="1F497D", fill_type="solid")
         cell_font = Font(name="Calibri", size=11)
 
-        ws_sum["A1"] = "VAT311 REFUND SUPPORTING DOSSIER — NOT AN OFFICIAL FTA FORM"
+        ws_sum["A1"] = "VAT311 REFUND APPLICATION — PREPARED FOR TAXPAYER REVIEW"
         ws_sum["A1"].font = title_font
 
         summary_rows = [

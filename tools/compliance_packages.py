@@ -94,7 +94,7 @@ def generate_vat311_support_package(business_id: int, period_codes: List[str],
                             (business_id,)).fetchone()
         ws = wb.active
         ws.title = "VAT311 Claim Summary"
-        ws.append(["VAT311 REFUND SUPPORT PACKAGE — NOT AN OFFICIAL FTA FORM"])
+        ws.append(["VAT311 REFUND APPLICATION — PREPARED FOR TAXPAYER REVIEW"])
         ws.append(["Business", prof["legal_name"] if prof else ""])
         ws.append(["TRN", prof["trn"] if prof else ""])
         ws.append(["Tax periods", ", ".join(period_codes)])
